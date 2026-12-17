@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { diffLines, diffStat, withContext } from "../src/core/diff";
 import { mergeText } from "../src/core/merge";
 import { conflictPath, excludeMatcher, isMergeable, splitPath } from "../src/core/paths";
 
@@ -89,4 +90,34 @@ test("merge keeps lines apart when the text has no final newline", () => {
 	const merged = mergeText("one\ntwo", "zero\none\ntwo", "one\ntwo\nthree");
 	expect(merged).toEqual({ clean: true, text: "zero\none\ntwo\nthree" });
 	expect(mergeText("", "mine\n", "").text).toBe("mine\n");
+});
+
+test("line diff", () => {
+	const before = "one\ntwo\nthree\n";
+	const after = "one\n2\nthree\nfour\n";
+	const lines = diffLines(before, after);
+	expect(lines).toEqual([
+		{ kind: "same", text: "one" },
+		{ kind: "removed", text: "two" },
+		{ kind: "added", text: "2" },
+		{ kind: "same", text: "three" },
+		{ kind: "added", text: "four" },
+	]);
+	expect(diffStat(lines)).toEqual({ added: 2, removed: 1 });
+	expect(diffLines("same\n", "same\n")).toEqual([{ kind: "same", text: "same" }]);
+	expect(diffLines("", "new\n")).toEqual([{ kind: "added", text: "new" }]);
+	expect(diffLines("old", "")).toEqual([{ kind: "removed", text: "old" }]);
+});
+
+test("a diff of a long note shows the changes and a little around them", () => {
+	const before = Array.from({ length: 40 }, (_, i) => `line ${i}`);
+	const after = [...before];
+	after[20] = "changed";
+	const parts = withContext(diffLines(before.join("\n"), after.join("\n")), 2);
+	expect(parts.map((part) => (part.kind === "skipped" ? part.count : part.lines.map((line) => line.text)))).toEqual([
+		18,
+		["line 18", "line 19", "line 20", "changed", "line 21", "line 22"],
+		17,
+	]);
+	expect(withContext(diffLines("a\nb\n", "a\nb\n"))).toEqual([{ kind: "skipped", count: 2 }]);
 });

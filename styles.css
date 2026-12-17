@@ -144,3 +144,121 @@
 	overflow-wrap: anywhere;
 	user-select: text;
 }
+
+/* History and conflicts */
+
+.dockersync-history-modal {
+	width: min(960px, 92vw);
+}
+
+.dockersync-history {
+	display: grid;
+	grid-template-columns: minmax(180px, 240px) 1fr;
+	gap: var(--size-4-4);
+	min-height: 320px;
+}
+
+.dockersync-versions {
+	max-height: 65vh;
+	overflow-y: auto;
+	border-right: var(--border-width) solid var(--background-modifier-border);
+	padding-right: var(--size-4-2);
+}
+
+.dockersync-version {
+	padding: var(--size-4-2) var(--size-4-3);
+	border-radius: var(--radius-s);
+	cursor: var(--cursor);
+}
+
+.dockersync-version:hover {
+	background: var(--background-modifier-hover);
+}
+
+.dockersync-version.is-selected {
+	background: var(--background-modifier-active-hover);
+}
+
+.dockersync-version-meta {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.dockersync-version-detail {
+	min-width: 0;
+}
+
+.dockersync-version-body {
+	max-height: 55vh;
+	overflow: auto;
+	user-select: text;
+}
+
+.dockersync-diff-note {
+	margin-bottom: var(--size-4-2);
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.dockersync-diff,
+.dockersync-preview-text {
+	margin: 0;
+	padding: var(--size-4-2) 0;
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+}
+
+.dockersync-preview-text {
+	padding: var(--size-4-2) var(--size-4-3);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.dockersync-diff-line {
+	display: flex;
+	gap: var(--size-4-2);
+	padding: 0 var(--size-4-3);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.dockersync-diff-mark {
+	flex-shrink: 0;
+	width: 1ch;
+	color: var(--text-faint);
+	user-select: none;
+}
+
+.dockersync-diff-added {
+	background: rgba(var(--color-green-rgb), 0.15);
+}
+
+.dockersync-diff-removed {
+	background: rgba(var(--color-red-rgb), 0.15);
+}
+
+.dockersync-diff-skip {
+	padding: var(--size-2-2) var(--size-4-3);
+	color: var(--text-faint);
+	font-style: italic;
+}
+
+.dockersync-deleted {
+	max-height: 60vh;
+	overflow-y: auto;
+}
+
+@media (max-width: 600px) {
+	.dockersync-history {
+		grid-template-columns: 1fr;
+	}
+
+	.dockersync-versions {
+		max-height: 30vh;
+		border-right: none;
+		border-bottom: var(--border-width) solid var(--background-modifier-border);
+		padding: 0 0 var(--size-4-2);
+	}
+}

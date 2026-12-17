@@ -2,6 +2,7 @@ import { App, Modal, setIcon, Setting } from "obsidian";
 
 import type DockerSyncPlugin from "../../main";
 import { LiveState } from "../../transport/live";
+import { ConflictModal } from "./conflict-modal";
 import { LogModal } from "./log-modal";
 import { ago, bytes, count, summarise } from "./text";
 
@@ -117,25 +118,17 @@ export class StatusModal extends Modal {
 
 		new Setting(this.contentEl)
 			.setName("Conflicts")
-			.setDesc("These notes were changed on two devices in the same place. Both versions were kept. Compare them, keep what you need and delete the copy.")
+			.setDesc("These files were changed on two devices in the same place. Both versions were kept.")
 			.setHeading();
 		for (const conflict of conflicts) {
 			new Setting(this.contentEl)
 				.setName(conflict.path)
 				.setDesc(`This device's version: ${conflict.copy}`)
 				.addButton((button) =>
-					button.setButtonText("Open both").onClick(() => {
-						this.close();
-						void this.app.workspace.openLinkText(conflict.path, "", false);
-						void this.app.workspace.openLinkText(conflict.copy, "", "split");
-					}),
-				)
-				.addButton((button) =>
-					button.setButtonText("Done").onClick(async () => {
-						await manager.engine.dismissConflict(conflict.copy);
-						this.plugin.manager?.wake();
-						this.render();
-					}),
+					button
+						.setButtonText("Review")
+						.setCta()
+						.onClick(() => this.plugin.show(new ConflictModal(this.app, this.plugin, conflict, () => this.render()))),
 				);
 		}
 	}

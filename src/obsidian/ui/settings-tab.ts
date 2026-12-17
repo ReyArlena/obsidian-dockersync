@@ -4,6 +4,7 @@ import type DockerSyncPlugin from "../../main";
 import { DeviceInfo } from "../../transport/client";
 import { FIXED_EXCLUDES } from "../settings";
 import { confirm } from "./confirm";
+import { DeletedModal } from "./deleted-modal";
 import { LogModal } from "./log-modal";
 import { PassphraseModal } from "./passphrase-modal";
 import { ago, bytes, count, summarise } from "./text";
@@ -43,7 +44,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 
 	private currentShape(): string {
 		const { plugin } = this;
-		return `${plugin.configured}|${plugin.client !== null}|${plugin.symlinks.available}`;
+		return `${plugin.configured}|${plugin.client !== null}|${plugin.vaultInfo !== null}`;
 	}
 
 	hide(): void {
@@ -73,6 +74,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			...this.connection(),
 			{ type: "group", heading: "Syncing", items: this.syncing() },
 			{ type: "group", heading: "Not synced", items: this.notSynced() },
+			{ type: "group", heading: "History", items: this.history() },
 			{ type: "group", heading: "Devices", items: this.deviceRows() },
 			{ type: "group", heading: "Passphrase", items: this.passphrase() },
 			{ type: "group", heading: "Troubleshooting", items: this.troubleshooting() },
@@ -241,6 +243,47 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			},
 		);
 		return items;
+	}
+
+	private history(): SettingDefinition[] {
+		const { plugin } = this;
+		return [
+			{
+				name: "Keep history for",
+				desc: "How long the server keeps old versions of your files and files you deleted. This is one setting for the whole vault, on all devices.",
+				aliases: ["versions", "retention"],
+				render: (setting) => {
+					const info = plugin.vaultInfo;
+					if (!info) {
+						setting.setDesc("Available when the server can be reached.");
+						return;
+					}
+					const most = plugin.account?.history_days_max ?? 365;
+					const choices = [7, 14, 30, 60, 90, 180, 365, 730].filter((days) => days <= most);
+					if (!choices.includes(info.history_days)) choices.push(info.history_days);
+					choices.sort((a, b) => a - b);
+					setting.addDropdown((dropdown) => {
+						for (const days of choices) dropdown.addOption(String(days), `${days} days`);
+						dropdown.setValue(String(info.history_days)).onChange(async (value) => {
+							try {
+								await plugin.setHistoryDays(Number(value));
+							} catch (error) {
+								new Notice(`Could not change the history: ${describe(error)}`);
+								dropdown.setValue(String(plugin.vaultInfo?.history_days ?? info.history_days));
+							}
+						});
+					});
+				},
+			},
+			{
+				name: "Deleted files",
+				desc: "Files that were deleted on any device and can still be restored. The history of a single file is in its file menu.",
+				aliases: ["restore", "trash"],
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText("Show").onClick(() => plugin.show(new DeletedModal(this.app, plugin))));
+				},
+			},
+		];
 	}
 
 	private flushExcludes(): void {

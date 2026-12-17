@@ -24,3 +24,8 @@ All notable changes to Docker Sync are documented here. The format follows
   symlinked folders and files (off by default), devices with sign out, a new
   passphrase, and a sync log.
 - A copy of a note is stashed for a week before a merge replaces it.
+- Version history of a file, with what changed since and a way to restore.
+- Deleted files that can be brought back, and a setting for how long the
+  server keeps history.
+- A page to review a conflict: what differs, and keep this device's version,
+  the other one, or both.

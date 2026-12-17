@@ -37,6 +37,13 @@ export function conflictPath(path: string, device: string, time: number, attempt
 	return `${dir}${name} (conflict, ${fileSafe(device)}, ${fileDate(time)}${suffix})${ext}`;
 }
 
+/** The name for a restored file when its old name is in use: `Note (restored 2026-12-17 22.41).md`. */
+export function restoredPath(path: string, time: number, attempt = 1): string {
+	const { dir, name, ext } = splitPath(path);
+	const suffix = attempt === 1 ? "" : ` ${attempt}`;
+	return `${dir}${name} (restored ${fileDate(time)}${suffix})${ext}`;
+}
+
 const TEXT_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
 
 /** Whether a file is merged line by line. Everything else is kept twice on conflict. */

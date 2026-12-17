@@ -7,7 +7,7 @@
 import { Bytes, fromUtf8, newId, utf8 } from "../crypto/bytes";
 import { Meta, VaultKeys } from "../crypto/format";
 import { mergeText } from "./merge";
-import { conflictPath, isMergeable } from "./paths";
+import { conflictPath, isMergeable, restoredPath } from "./paths";
 import {
 	ConflictNote,
 	Entry,
@@ -158,6 +158,32 @@ export class SyncEngine {
 	}
 
 	/**
+	 * Brings a deleted file back with the given content, as the next version
+	 * of the same file, so its history continues. Returns the path it was
+	 * written to, which differs from `path` when that is in use.
+	 */
+	async revive(deleted: RemoteRecord, path: string, data: Bytes): Promise<string> {
+		const known = this.entries.get(deleted.id);
+		if (known) return known.at ?? known.path;
+		let target = path;
+		for (let attempt = 1; this.where.has(target) || (await this.fs.stat(target)); attempt++) {
+			target = restoredPath(path, this.now(), attempt);
+		}
+		await this.fs.write(target, data);
+		// With no tag the file counts as changed, and the next sync pushes it
+		// on top of the deletion.
+		await this.setEntry({ id: deleted.id, path, at: target, version: deleted.version, tag: "", blob: "", mtime: -1, size: -1 });
+		return target;
+	}
+
+	/** Forgets conflicts whose copy is gone: deleting the copy is how a conflict is closed. */
+	private async pruneConflicts(): Promise<void> {
+		for (const note of [...this.conflictNotes]) {
+			if (!(await this.fs.stat(note.copy))) await this.dismissConflict(note.copy);
+		}
+	}
+
+	/**
 	 * Makes the next sync look at every file on the server again. Needed when
 	 * the set of synced files grew, because changes to files that were left
 	 * out have been passed over.
@@ -231,7 +257,10 @@ export class SyncEngine {
 			let scan = await this.scan();
 			if ((await this.pull(scan, report)) > 0) scan = await this.scan();
 			const again = await this.push(scan, options, report);
-			if (!again) return report;
+			if (!again) {
+				await this.pruneConflicts();
+				return report;
+			}
 		}
 		report.errors.push("Some changes could not be settled yet. They are tried again on the next sync.");
 		return report;

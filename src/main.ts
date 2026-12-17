@@ -11,6 +11,8 @@ import { obsidianHttp } from "./obsidian/http";
 import { DEFAULT_SETTINGS, FIXED_EXCLUDES, readSettings, Settings } from "./obsidian/settings";
 import { IdbStore } from "./obsidian/state-db";
 import { SymlinkIndex } from "./obsidian/symlinks";
+import { DeletedModal } from "./obsidian/ui/deleted-modal";
+import { HistoryModal } from "./obsidian/ui/history-modal";
 import { LogModal } from "./obsidian/ui/log-modal";
 import { MassDeleteModal } from "./obsidian/ui/mass-delete-modal";
 import { DockerSyncSettingTab } from "./obsidian/ui/settings-tab";
@@ -18,7 +20,7 @@ import { SetupModal } from "./obsidian/ui/setup-modal";
 import { StatusModal } from "./obsidian/ui/status-modal";
 import { StatusView } from "./obsidian/ui/status-view";
 import { ObsidianFs } from "./obsidian/vault-fs";
-import { Account, ServerClient } from "./transport/client";
+import { Account, ServerClient, VaultInfo } from "./transport/client";
 
 const STASH_DAYS = 7;
 const MIB = 1024 * 1024;
@@ -43,6 +45,10 @@ export default class DockerSyncPlugin extends Plugin {
 	manager: SyncManager | null = null;
 	client: ServerClient | null = null;
 	account: Account | null = null;
+	vaultInfo: VaultInfo | null = null;
+	/** The vault's keys while sync is running, for reading history. */
+	keys: VaultKeys | null = null;
+	private deviceNames = new Map<number, string>();
 	/** Why sync could not be started, if it could not. */
 	problem: string | null = null;
 	starting = false;
@@ -81,6 +87,36 @@ export default class DockerSyncPlugin extends Plugin {
 			},
 		});
 		this.addCommand({ id: "set-up", name: "Set up this device", callback: () => this.openSetup() });
+		this.addCommand({
+			id: "show-history",
+			name: "Show version history of the current file",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.manager) return false;
+				if (!checking) this.show(new HistoryModal(this.app, this, file));
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "show-deleted",
+			name: "Show deleted files",
+			checkCallback: (checking) => {
+				if (!this.manager) return false;
+				if (!checking) this.show(new DeletedModal(this.app, this));
+				return true;
+			},
+		});
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu, file) => {
+				if (!(file instanceof TFile) || !this.manager) return;
+				menu.addItem((item) =>
+					item
+						.setTitle("Show sync history")
+						.setIcon("history")
+						.onClick(() => this.show(new HistoryModal(this.app, this, file))),
+				);
+			}),
+		);
 
 		this.registerEvent(this.app.vault.on("create", (file) => this.onCreate(file)));
 		this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
@@ -185,10 +221,11 @@ export default class DockerSyncPlugin extends Plugin {
 				const client = new ServerClient(obsidianHttp, this.settings.serverUrl, this.device.token);
 				this.client = client;
 				this.store = await IdbStore.open(this.device.databaseName);
+				this.keys = await VaultKeys.from(key);
 				this.manager = await SyncManager.start({
 					client,
 					vaultId: this.settings.vaultId,
-					keys: await VaultKeys.from(key),
+					keys: this.keys,
 					fs: this.fs,
 					store: this.store,
 					deviceName: this.device.deviceName,
@@ -231,6 +268,8 @@ export default class DockerSyncPlugin extends Plugin {
 		this.manager = null;
 		this.client = null;
 		this.account = null;
+		this.vaultInfo = null;
+		this.keys = null;
 		this.store?.close();
 		this.store = null;
 		this.statusChanged();
@@ -240,8 +279,14 @@ export default class DockerSyncPlugin extends Plugin {
 	private async loadAccount(client: ServerClient): Promise<void> {
 		try {
 			const account = await client.me();
+			const vaultInfo = await client.vaultInfo(this.settings.vaultId);
 			if (this.client !== client) return;
 			this.account = account;
+			this.vaultInfo = vaultInfo;
+			if (vaultInfo.label !== this.settings.vaultLabel) {
+				this.settings.vaultLabel = vaultInfo.label;
+				await this.saveSettings();
+			}
 			this.statusChanged();
 		} catch {
 			// The next sync reports what is wrong.
@@ -282,6 +327,41 @@ export default class DockerSyncPlugin extends Plugin {
 		} finally {
 			store.close();
 		}
+	}
+
+	// History
+
+	/** Learns the names of the account's devices, which versions and deletions are shown with. */
+	async loadDeviceNames(): Promise<void> {
+		if (!this.client) return;
+		const answer = await this.client.devices();
+		this.deviceNames = new Map(answer.devices.map((device) => [device.id, device.name]));
+	}
+
+	deviceName(id: number | null): string {
+		if (id === null) return "the server";
+		if (id === this.device.deviceId) return "this device";
+		return this.deviceNames.get(id) ?? "another device";
+	}
+
+	/** Replaces what a file contains, as an edit that syncs like any other. */
+	async replaceContent(path: string, data: Bytes): Promise<void> {
+		await this.fs.write(path, data);
+		this.manager?.noteChange(path);
+	}
+
+	/** Moves a file to the trash, as a deletion that syncs like any other. */
+	async trash(path: string): Promise<void> {
+		const file = this.app.vault.getFileByPath(path);
+		if (file) await this.app.fileManager.trashFile(file);
+		this.manager?.noteChange(path);
+	}
+
+	/** Sets for how many days the server keeps old versions and deleted files. */
+	async setHistoryDays(days: number): Promise<void> {
+		if (!this.client) return;
+		this.vaultInfo = await this.client.updateVault(this.settings.vaultId, { history_days: days });
+		this.statusChanged();
 	}
 
 	// Actions

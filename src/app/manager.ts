@@ -283,7 +283,8 @@ export class SyncManager {
 
 	private failed(error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
-		this.options.log?.(`sync failed: ${message}`);
+		// While the server is away the same failure repeats with every retry. Once is enough.
+		if (message !== this.current.lastError) this.options.log?.(`sync failed: ${message}`);
 		if (error instanceof ApiError && error.signedOut) {
 			this.signedOut();
 			return;

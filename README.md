@@ -38,6 +38,19 @@ server cannot recover it for you.
 
 The state of sync is in the status bar, and behind the cloud icon in the ribbon on phones.
 
+## History
+
+The server keeps older versions of your files and files you deleted, for 30 days unless you change it
+in the settings. "Show sync history" in a file's menu lists the versions of that file, shows what
+changed since, and restores one. "Show deleted files" in the command palette brings deleted files back.
+All of it is decrypted on your device.
+
+## Where the key is kept
+
+The sign-in of a device and the key of the vault are kept in Obsidian's keychain, not in the plugin's
+settings file. On a system without a secret store, Obsidian keeps its keychain unencrypted and tells
+you so. Your notes are in plain files on the same device either way.
+
 Not synced: the `.obsidian` folder (planned), empty folders, symbolic links unless you switch them on,
 and whatever is on the exclude list of the device. Requires Obsidian 1.13 or later.
 

@@ -428,4 +428,48 @@ describe("safety", () => {
 		expect(a.fs.snapshot()).toEqual(files);
 		expect(b.fs.snapshot()).toEqual(files);
 	});
+
+	test("a deleted file is brought back as the same file, with its history", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n" });
+		a.fs.put("a.md", "one, edited\n");
+		await world.settle();
+		const id = a.engine.entryAt("a.md")!.id;
+		a.fs.delete("a.md");
+		await world.settle();
+		expect(b.fs.text("a.md")).toBeUndefined();
+
+		const tombstone = world.server.files.get(id)!;
+		expect(tombstone.deleted).toBe(true);
+		expect(await b.engine.revive(tombstone, "a.md", new TextEncoder().encode("one, edited\n"))).toBe("a.md");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "one, edited\n", "b.md": "two\n" });
+		expect(world.server.files.get(id)).toMatchObject({ deleted: false, version: 4 });
+		expect(world.server.files.size).toBe(2);
+
+		// When the old name is taken, the file comes back under another one.
+		a.fs.delete("b.md");
+		await world.settle();
+		const other = [...world.server.files.values()].find((record) => record.deleted)!;
+		b.fs.put("b.md", "a new note with the old name\n");
+		const restored = await b.engine.revive(other, "b.md", new TextEncoder().encode("two\n"));
+		expect(restored).toMatch(/^b \(restored \d{4}-\d\d-\d\d \d\d\.\d\d\)\.md$/);
+		await world.settle();
+		expect(a.fs.text(restored)).toBe("two\n");
+		expect(a.fs.text("b.md")).toBe("a new note with the old name\n");
+	});
+
+	test("deleting the copy closes the conflict", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "laptop\n");
+		b.fs.put("a.md", "phone\n");
+		await a.syncClean();
+		await world.settle();
+		expect(b.engine.conflicts).toHaveLength(1);
+		b.fs.delete(b.copies()[0]!);
+		await world.settle();
+		expect(b.engine.conflicts).toEqual([]);
+		await b.restart();
+		expect(b.engine.conflicts).toEqual([]);
+		expect(a.copies()).toEqual([]);
+	});
 });
