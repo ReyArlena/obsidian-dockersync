@@ -8,6 +8,13 @@ import { Http, HttpResponse } from "./http";
 /** The version of the protocol this plugin speaks. */
 export const PROTOCOL_VERSION = 1;
 const MAX_BATCH = 500;
+/**
+ * Files larger than this go up in parts of this size, so no request is too
+ * large for a proxy in front of the server (Cloudflare allows 100 MB), and
+ * a dropped connection costs one part, not the whole file.
+ */
+const PART_BYTES = 16 * 1024 * 1024;
+const PART_TRIES = 3;
 
 /** The server answered, with an error. */
 export class ApiError extends Error {
@@ -223,8 +230,8 @@ export class ServerClient {
 		await this.request("PUT", `/vaults/${id}/key`, { envelope });
 	}
 
-	vault(id: string): VaultRemote {
-		return new VaultRemote(this, id);
+	vault(id: string, partBytes = PART_BYTES): VaultRemote {
+		return new VaultRemote(this, id, partBytes);
 	}
 
 	/** Address of the live connection of a vault. */
@@ -264,6 +271,7 @@ export class VaultRemote implements Remote {
 	constructor(
 		private readonly client: ServerClient,
 		readonly id: string,
+		private readonly partBytes = PART_BYTES,
 	) {
 		this.path = `/vaults/${id}`;
 	}
@@ -284,10 +292,37 @@ export class VaultRemote implements Remote {
 
 	async upload(blob: Bytes): Promise<string> {
 		const hash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", blob)));
+		if (blob.length > this.partBytes) return this.uploadInParts(blob, hash);
 		const response = await this.client.request("POST", `${this.path}/blobs`, blob, { "X-Blob-Hash": hash });
 		const answer = JSON.parse(fromUtf8(new Uint8Array(response.body))) as { hash: string };
 		if (answer.hash !== hash) throw new NetworkError("The server stored something else than was sent.");
 		return hash;
+	}
+
+	private async uploadInParts(blob: Bytes, hash: string): Promise<string> {
+		const { id } = await this.client.call<{ id: string }>("POST", `${this.path}/uploads`, {});
+		const count = Math.ceil(blob.length / this.partBytes);
+		try {
+			for (let index = 0; index < count; index++) {
+				const part = blob.subarray(index * this.partBytes, (index + 1) * this.partBytes);
+				for (let attempt = 1; ; attempt++) {
+					try {
+						await this.client.request("PUT", `${this.path}/uploads/${id}/${index}`, part);
+						break;
+					} catch (error) {
+						// A dropped connection is worth another go. A refusal by the server is not.
+						if (!(error instanceof NetworkError) || attempt >= PART_TRIES) throw error;
+					}
+				}
+			}
+			const answer = await this.client.call<{ hash: string }>("POST", `${this.path}/uploads/${id}`, { parts: count, hash });
+			if (answer.hash !== hash) throw new NetworkError("The server stored something else than was sent.");
+			return hash;
+		} catch (error) {
+			// Leave nothing half sent behind. The server would remove it in a day anyway.
+			await this.client.request("DELETE", `${this.path}/uploads/${id}`).catch(() => undefined);
+			throw error;
+		}
 	}
 
 	async download(hash: string): Promise<Bytes> {

@@ -188,6 +188,45 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 		expect(Buffer.from(await phone.fs.read("video.mp4")).equals(Buffer.from(big))).toBe(true);
 	});
 
+	test("a file too large for one request goes up in parts", async () => {
+		const client = await signedIn("Parts");
+		const vaultId = newId();
+		await client.createVault(vaultId, "Parts", await wrapKey(randomBytes(32), "amber basket cedar dune ember fjord", vaultId, FAST_KDF));
+		// Parts of 64 KiB, so a few hundred KiB already take several requests.
+		const remote = client.vault(vaultId, 64 * 1024);
+		const blob = randomBytes(300 * 1024 + 123);
+		const hash = await remote.upload(blob);
+		expect(await remote.download(hash)).toEqual(blob);
+		// What fits in one request still goes in one.
+		const small = randomBytes(1000);
+		expect(await remote.download(await remote.upload(small))).toEqual(small);
+
+		// A dropped connection in the middle costs one part, not the upload.
+		let dropped = 0;
+		const flaky = new ServerClient(
+			async (request) => {
+				if (request.method === "PUT" && request.url.endsWith("/2") && dropped++ === 0) throw new Error("connection reset");
+				return fetchHttp(request);
+			},
+			server.url,
+			client.currentToken,
+		);
+		const again = randomBytes(300 * 1024);
+		expect(await client.vault(vaultId).download(await flaky.vault(vaultId, 64 * 1024).upload(again))).toEqual(again);
+		expect(dropped).toBe(2);
+
+		// A refusal is not tried again, and nothing half sent is left on the server.
+		const big = new Uint8Array(9 * 1024 * 1024);
+		const refused = await client
+			.vault(vaultId, 1024 * 1024)
+			.upload(big)
+			.catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(ApiError);
+		expect((refused as ApiError).code).toBe("too_large");
+		const uploads = joinPath(server.dataDir, "vaults", vaultId, "uploads");
+		expect(readdirSync(uploads)).toEqual([]);
+	});
+
 	test("the server's own export reads what the plugin wrote", async () => {
 		const client = await signedIn("Setup");
 		const id = newId();

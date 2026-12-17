@@ -35,3 +35,5 @@ All notable changes to Docker Sync are documented here. The format follows
 - Sharing: a note can be published as a web page for anyone with the link.
   The page follows the note when it changes, links between shared notes
   work, and the link is kept in a property of the note.
+- Large files are sent in parts, so a proxy that limits request size is not
+  in the way.

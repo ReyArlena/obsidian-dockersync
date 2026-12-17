@@ -26,6 +26,8 @@ function freePort(): Promise<number> {
 
 export interface RealServer {
 	url: string;
+	/** The folder the server keeps its data in. */
+	dataDir: string;
 	/** Creates a user and returns its account key. */
 	addUser(name: string): string;
 	/** Runs a command of the server's own tool on the same data. */
@@ -36,7 +38,7 @@ export interface RealServer {
 export async function startServer(): Promise<RealServer> {
 	const data = mkdtempSync(join(tmpdir(), "dockersync-test-"));
 	const port = await freePort();
-	const settings = { DOCKERSYNC_DATA: data, DOCKERSYNC_LISTEN: `127.0.0.1:${port}`, DOCKERSYNC_LOG: "warn" };
+	const settings = { DOCKERSYNC_DATA: data, DOCKERSYNC_LISTEN: `127.0.0.1:${port}`, DOCKERSYNC_LOG: "warn", DOCKERSYNC_MAX_FILE_MB: "8" };
 	const child = spawn(SERVER_BIN, ["serve"], {
 		env: { ...process.env, ...settings },
 		stdio: ["ignore", "inherit", "inherit"],
@@ -62,6 +64,7 @@ export async function startServer(): Promise<RealServer> {
 
 	return {
 		url,
+		dataDir: data,
 		run,
 		addUser(name) {
 			const key = /dsk_\S+/.exec(run("user", "add", name))?.[0];
