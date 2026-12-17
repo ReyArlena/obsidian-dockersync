@@ -119,7 +119,7 @@ export class ObsidianFs implements VaultFs {
 		} else if (await vault.adapter.exists(path)) {
 			if (!(await vault.adapter.trashSystem(path))) await vault.adapter.trashLocal(path);
 		}
-		await this.removeEmptyFolders(parentOf(path));
+		await this.removeEmptyFolders(parentOf(path), path);
 	}
 
 	async rename(from: string, to: string): Promise<void> {
@@ -135,7 +135,7 @@ export class ObsidianFs implements VaultFs {
 			await this.makeHiddenFolder(parentOf(to));
 			await vault.adapter.rename(from, to);
 		}
-		await this.removeEmptyFolders(parentOf(from));
+		await this.removeEmptyFolders(parentOf(from), from);
 	}
 
 	private async makeFolder(path: string): Promise<void> {
@@ -155,15 +155,17 @@ export class ObsidianFs implements VaultFs {
 	}
 
 	/** A folder that sync has emptied is removed, as it was on the device the change came from. */
-	private async removeEmptyFolders(path: string): Promise<void> {
-		let removed = "";
+	private async removeEmptyFolders(path: string, gone: string): Promise<void> {
+		// Obsidian may not have noticed yet that the file is gone.
+		let removed = gone;
 		for (let current = path; current !== ""; current = parentOf(current)) {
 			const folder = this.app.vault.getAbstractFileByPath(current);
-			// Obsidian may not have noticed yet that the folder below is gone.
 			if (!(folder instanceof TFolder) || folder.children.some((child) => child.path !== removed)) return;
 			try {
-				// Refuses a folder that is not empty, so nothing can be lost here.
-				await this.app.vault.adapter.rmdir(current, false);
+				// Files Obsidian does not show count too: the folder has to be empty on disk.
+				const onDisk = await this.app.vault.adapter.list(current);
+				if (onDisk.folders.length > 0 || onDisk.files.some((file) => file !== removed)) return;
+				await this.app.fileManager.trashFile(folder);
 			} catch {
 				return;
 			}
