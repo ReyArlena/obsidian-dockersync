@@ -37,6 +37,10 @@ ln -s "$PWD" "/path/to/vault/.obsidian/plugins/dockersync"
 The encryption test vectors in `spec/` come from the server repository. `bun run sync-spec` copies them
 again.
 
+Some tests run the plugin's sync engine against the real server. They need a built server in a checkout
+next to this one (`cargo build` in `../obsidian-dockersync-server`), or `DOCKERSYNC_BIN` pointing at a
+`dockersync` binary. Without one they are skipped.
+
 ## Credits
 
 Passphrases use the [EFF large wordlist](https://www.eff.org/dice) by the Electronic Frontier

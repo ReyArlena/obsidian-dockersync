@@ -14,5 +14,10 @@ export default defineConfig(
 		},
 	},
 	...obsidianmd.configs.recommended,
+	{
+		// Tests run in Bun, not in Obsidian.
+		files: ["tests/**"],
+		rules: { "no-restricted-globals": "off", "obsidianmd/prefer-window-timers": "off" },
+	},
 	globalIgnores(["node_modules", "main.js", "esbuild.config.mjs", "version-bump.mjs", "scripts", "versions.json", "spec"]),
 );
