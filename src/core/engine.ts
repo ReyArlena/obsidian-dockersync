@@ -35,8 +35,10 @@ export interface EngineOptions {
 	deviceName: string;
 	/** Paths that are not synced. */
 	isExcluded?: (path: string) => boolean;
-	/** Largest file in bytes that is uploaded. */
-	maxFileSize?: number;
+	/** Largest encrypted file in bytes that is uploaded, asked for every upload. */
+	maxFileSize?: () => number | undefined;
+	/** Keeps a copy of a file that is about to be replaced by a merge, in case the merge is wrong. */
+	stash?: (path: string, data: Bytes) => Promise<void>;
 	now?: () => number;
 	log?: (message: string) => void;
 	onProgress?: (progress: Progress) => void;
@@ -148,6 +150,32 @@ export class SyncEngine {
 
 	get fileCount(): number {
 		return this.entries.size;
+	}
+
+	/** The server's sequence number up to which this device has everything. */
+	get sequence(): number {
+		return this.seq;
+	}
+
+	/** Every synced file this device knows. */
+	allEntries(): Entry[] {
+		return [...this.entries.values()];
+	}
+
+	/**
+	 * Brings back the files that are synced but missing on this device, for
+	 * when a large deletion was not meant. Returns how many came back.
+	 */
+	async restoreMissing(): Promise<number> {
+		let restored = 0;
+		for (const entry of [...this.entries.values()]) {
+			const here = entry.at ?? entry.path;
+			if (this.excluded(here) || !entry.blob || (await this.fs.stat(here))) continue;
+			const stat = await this.fs.write(here, await this.fetch(entry), entry.mtime > 0 ? entry.mtime : undefined);
+			await this.setEntry({ ...entry, mtime: stat.mtime, size: stat.size });
+			restored++;
+		}
+		return restored;
 	}
 
 	/** The entry of the file at a path, if it is synced. */
@@ -533,7 +561,10 @@ export class SyncEngine {
 						await this.fs.write(path, theirs, meta.mtime);
 						return false;
 					}
-					if (!sameBytes(data, mine)) await this.fs.write(path, data);
+					if (!sameBytes(data, mine)) {
+						await this.options.stash?.(path, mine);
+						await this.fs.write(path, data);
+					}
 					this.log(`merged changes from another device into ${path}`);
 					return true;
 				}
@@ -627,7 +658,7 @@ export class SyncEngine {
 	private async prepareWrite(entry: Entry | null, path: string, report: SyncReport): Promise<Prepared | null> {
 		const stat = await this.fs.stat(path);
 		if (!stat) return null;
-		const limit = this.options.maxFileSize;
+		const limit = this.options.maxFileSize?.();
 		if (limit !== undefined && sealedSize(stat.size) > limit) {
 			if (!this.warned.has(path)) report.errors.push(`${path} is larger than the server allows and is not synced.`);
 			this.warned.add(path);
@@ -674,6 +705,12 @@ export class SyncEngine {
 		switch (result.status) {
 			case "ok":
 				await accept(result.version);
+				// Sequence numbers have no gaps: when ours is the next one, there
+				// is nothing in between left to pull.
+				if (result.seq === this.seq + 1) {
+					this.seq = result.seq;
+					await this.store.setSeq(this.seq);
+				}
 				return false;
 
 			case "conflict": {

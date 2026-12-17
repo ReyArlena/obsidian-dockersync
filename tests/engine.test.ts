@@ -373,4 +373,42 @@ describe("safety", () => {
 		// Only the copy was uploaded.
 		expect(world.server.uploads).toBe(uploads + 1);
 	});
+
+	test("a file larger than the server allows stays on the device, and says so once", async () => {
+		const { world, a, b } = await pair({ "a.md": "small\n" });
+		a.maxFileSize = 2000;
+		a.fs.put("big.bin", "x".repeat(5000));
+		const report = await a.sync();
+		expect(report.errors).toEqual(["big.bin is larger than the server allows and is not synced."]);
+		expect((await a.sync()).errors).toEqual([]);
+		await b.syncClean();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "small\n" });
+		// Once it fits, it goes up.
+		a.maxFileSize = undefined;
+		await world.settle();
+		expect(Object.keys(b.fs.snapshot())).toEqual(["a.md", "big.bin"]);
+	});
+
+	test("the local version is stashed before a merge replaces it", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\ntwo\nthree\n" });
+		a.fs.put("a.md", "ONE\ntwo\nthree\n");
+		b.fs.put("a.md", "one\ntwo\nTHREE\n");
+		await a.syncClean();
+		await world.settle();
+		expect(b.stashed).toEqual({ "a.md": "one\ntwo\nTHREE\n" });
+		expect(a.stashed).toEqual({});
+	});
+
+	test("files deleted by mistake can be brought back instead of deleted everywhere", async () => {
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 40; i++) files[`note ${i}.md`] = `text ${i}`;
+		const { world, a, b } = await pair(files);
+		for (let i = 0; i < 30; i++) a.fs.delete(`note ${i}.md`);
+		expect(await a.syncClean()).toMatchObject({ heldDeletes: 30 });
+		expect(await a.engine.restoreMissing()).toBe(30);
+		expect(await a.syncClean()).toMatchObject({ heldDeletes: 0, pushed: 0 });
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual(files);
+		expect(b.fs.snapshot()).toEqual(files);
+	});
 });

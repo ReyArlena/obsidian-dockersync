@@ -12,6 +12,8 @@ export class Device {
 	readonly log: string[] = [];
 	engine!: SyncEngine;
 	isExcluded: ((path: string) => boolean) | undefined;
+	maxFileSize: number | undefined;
+	readonly stashed: Record<string, string> = {};
 
 	constructor(
 		readonly name: string,
@@ -31,6 +33,11 @@ export class Device {
 			keys: await VaultKeys.from(VAULT_KEY),
 			deviceName: this.name,
 			isExcluded: (path) => this.isExcluded?.(path) ?? false,
+			maxFileSize: () => this.maxFileSize,
+			stash: (path, data) => {
+				this.stashed[path] = new TextDecoder().decode(data);
+				return Promise.resolve();
+			},
 			now: this.world.clock.now,
 			log: (message) => this.log.push(message),
 		});
