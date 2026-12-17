@@ -24,4 +24,23 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run build
+      # Part of the tests runs against the real server, built from its
+      # repository. Without it those tests are skipped.
+      - id: server
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: ReyArlena/obsidian-dockersync-server
+          path: server
+      - if: steps.server.outcome == 'success'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.server.outcome == 'success'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - if: steps.server.outcome == 'success'
+        run: cargo build --locked -p dockersync
+        working-directory: server
       - run: bun test
+        env:
+          DOCKERSYNC_BIN: ${{ github.workspace }}/server/target/debug/dockersync

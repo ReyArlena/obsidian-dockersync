@@ -107,6 +107,13 @@ Some tests run the plugin's sync engine against the real server. They need a bui
 next to this one (`cargo build` in `../obsidian-dockersync-server`), or `DOCKERSYNC_BIN` pointing at a
 `dockersync` binary. Without one they are skipped.
 
+### Releasing
+
+Set the version in `package.json`, run `bun run version` (it copies the version into `manifest.json` and
+`versions.json`), move the changelog entries under the new version, commit, and push a tag that is the
+bare version number, for example `0.1.0`. The release workflow builds the plugin and attaches `main.js`,
+`manifest.json` and `styles.css` to a draft release. Publishing the draft is the release.
+
 ## Credits
 
 Passphrases use the [EFF large wordlist](https://www.eff.org/dice) by the Electronic Frontier
