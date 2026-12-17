@@ -1,0 +1,263 @@
+// In-memory versions of what the engine needs, so that sync between several
+// devices can be tested without Obsidian and without a server.
+
+import { Bytes, fromUtf8, toHex, utf8 } from "../../src/crypto/bytes";
+import {
+	ChangesPage,
+	ConflictNote,
+	Entry,
+	FileStat,
+	PushChange,
+	PushResult,
+	Remote,
+	RemoteRecord,
+	StateStore,
+	StoredState,
+	VaultFs,
+} from "../../src/core/types";
+
+/** A clock that never returns the same time twice, shared by the devices of a test. */
+export class Clock {
+	private time = 1_765_000_000_000;
+
+	now = (): number => {
+		this.time += 1;
+		return this.time;
+	};
+
+	advance(ms: number): void {
+		this.time += ms;
+	}
+}
+
+export class MemoryFs implements VaultFs {
+	readonly files = new Map<string, { data: Bytes; mtime: number }>();
+	/** Paths removed through `remove`, as a trash would keep them. */
+	readonly trash: string[] = [];
+	/** Operations the engine performed, to check that it does no needless work. */
+	writes = 0;
+
+	constructor(private readonly clock: Clock) {}
+
+	list(): Promise<FileStat[]> {
+		return Promise.resolve([...this.files.keys()].map((path) => this.statNow(path)!));
+	}
+
+	stat(path: string): Promise<FileStat | null> {
+		return Promise.resolve(this.statNow(path));
+	}
+
+	read(path: string): Promise<Bytes> {
+		const file = this.files.get(path);
+		if (!file) return Promise.reject(new Error(`no such file: ${path}`));
+		return Promise.resolve(file.data.slice());
+	}
+
+	write(path: string, data: Bytes, mtime?: number): Promise<FileStat> {
+		this.writes++;
+		this.files.set(path, { data: data.slice(), mtime: mtime ?? this.clock.now() });
+		return Promise.resolve(this.statNow(path)!);
+	}
+
+	remove(path: string): Promise<void> {
+		if (!this.files.delete(path)) return Promise.reject(new Error(`no such file: ${path}`));
+		this.trash.push(path);
+		return Promise.resolve();
+	}
+
+	rename(from: string, to: string): Promise<void> {
+		const file = this.files.get(from);
+		if (!file) return Promise.reject(new Error(`no such file: ${from}`));
+		if (this.files.has(to)) return Promise.reject(new Error(`already exists: ${to}`));
+		this.files.delete(from);
+		this.files.set(to, file);
+		return Promise.resolve();
+	}
+
+	private statNow(path: string): FileStat | null {
+		const file = this.files.get(path);
+		return file ? { path, mtime: file.mtime, size: file.data.length } : null;
+	}
+
+	// What a person does to the vault.
+
+	put(path: string, text: string): void {
+		this.files.set(path, { data: utf8(text), mtime: this.clock.now() });
+	}
+
+	text(path: string): string | undefined {
+		const file = this.files.get(path);
+		return file ? fromUtf8(file.data) : undefined;
+	}
+
+	delete(path: string): void {
+		this.files.delete(path);
+	}
+
+	move(from: string, to: string): void {
+		const file = this.files.get(from);
+		if (!file || this.files.has(to)) throw new Error(`cannot move ${from} to ${to}`);
+		this.files.delete(from);
+		this.files.set(to, file);
+	}
+
+	/** Every file and its text, sorted by path. */
+	snapshot(): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const path of [...this.files.keys()].sort()) out[path] = fromUtf8(this.files.get(path)!.data);
+		return out;
+	}
+}
+
+export class MemoryStore implements StateStore {
+	state: StoredState = { seq: 0, entries: [], conflicts: [] };
+
+	load(): Promise<StoredState> {
+		return Promise.resolve(structuredClone(this.state));
+	}
+
+	setSeq(seq: number): Promise<void> {
+		this.state.seq = seq;
+		return Promise.resolve();
+	}
+
+	putEntry(entry: Entry): Promise<void> {
+		this.state.entries = this.state.entries.filter((other) => other.id !== entry.id);
+		this.state.entries.push(structuredClone(entry));
+		return Promise.resolve();
+	}
+
+	deleteEntry(id: string): Promise<void> {
+		this.state.entries = this.state.entries.filter((entry) => entry.id !== id);
+		return Promise.resolve();
+	}
+
+	addConflict(conflict: ConflictNote): Promise<void> {
+		this.state.conflicts.push(conflict);
+		return Promise.resolve();
+	}
+
+	removeConflict(copy: string): Promise<void> {
+		this.state.conflicts = this.state.conflicts.filter((note) => note.copy !== copy);
+		return Promise.resolve();
+	}
+}
+
+/**
+ * A server in memory that follows the rules of docs/PROTOCOL.md: a push is
+ * accepted only on the version the client saw, and two live files cannot
+ * share a path tag.
+ */
+export class MemoryServer {
+	seq = 0;
+	readonly files = new Map<string, RemoteRecord>();
+	readonly history = new Map<string, RemoteRecord[]>();
+	readonly blobs = new Map<string, Bytes>();
+	pageSize = 1000;
+	uploads = 0;
+
+	/** A connection to this server for one device. */
+	remote(device: number): MemoryRemote {
+		return new MemoryRemote(this, device);
+	}
+
+	/** Forgets old versions, as the server does after the history period. */
+	pruneHistory(): void {
+		const kept = new Set<string>();
+		for (const [id, record] of this.files) {
+			this.history.set(id, [record]);
+			if (record.blob) kept.add(record.blob);
+		}
+		for (const hash of [...this.blobs.keys()]) if (!kept.has(hash)) this.blobs.delete(hash);
+	}
+}
+
+export class MemoryRemote implements Remote {
+	/** Set to make every call fail, as when the network is down. */
+	offline = false;
+	/** Called before each push, to let a test slip another device's change in. */
+	beforePush: (() => Promise<void>) | null = null;
+	/** Makes the next push succeed on the server but fail for the caller. */
+	loseNextAnswer = false;
+
+	constructor(
+		private readonly server: MemoryServer,
+		private readonly device: number,
+	) {}
+
+	private check(): void {
+		if (this.offline) throw new Error("offline");
+	}
+
+	changes(since: number): Promise<ChangesPage> {
+		this.check();
+		const all = [...this.server.files.values()].filter((r) => r.seq > since).sort((a, b) => a.seq - b.seq);
+		const changes = all.slice(0, this.server.pageSize);
+		const next = changes.length > 0 ? changes[changes.length - 1]!.seq : Math.min(since, this.server.seq);
+		return Promise.resolve(structuredClone({ changes, next, head: this.server.seq, more: all.length > changes.length }));
+	}
+
+	async push(changes: PushChange[]): Promise<PushResult[]> {
+		this.check();
+		if (this.beforePush) {
+			const hook = this.beforePush;
+			this.beforePush = null;
+			await hook();
+		}
+		const results = changes.map((change) => this.apply(change));
+		if (this.loseNextAnswer) {
+			this.loseNextAnswer = false;
+			throw new Error("connection lost");
+		}
+		return structuredClone(results);
+	}
+
+	private apply(change: PushChange): PushResult {
+		const { server } = this;
+		const id = change.id;
+		const current = server.files.get(id) ?? null;
+		if (change.base_version !== (current?.version ?? 0)) return { status: "conflict", id, current };
+		if (!current && change.deleted) return { status: "invalid", id, message: "cannot delete a file the server does not have" };
+		if (!change.deleted) {
+			if (!change.blob || !server.blobs.has(change.blob)) {
+				return { status: "invalid", id, message: "blob has not been uploaded" };
+			}
+			const other = [...server.files.values()].find((r) => !r.deleted && r.id !== id && r.path_tag === change.path_tag);
+			if (other) return { status: "path_taken", id, other };
+		}
+		const record: RemoteRecord = {
+			id,
+			version: (current?.version ?? 0) + 1,
+			seq: ++server.seq,
+			deleted: change.deleted ?? false,
+			path_tag: change.path_tag,
+			meta: change.meta,
+			blob: change.deleted ? null : change.blob!,
+			size: change.size ?? 0,
+			device: this.device,
+			time: Date.now(),
+		};
+		server.files.set(id, record);
+		server.history.set(id, [record, ...(server.history.get(id) ?? [])]);
+		return { status: "ok", id, version: record.version, seq: record.seq };
+	}
+
+	async upload(blob: Bytes): Promise<string> {
+		this.check();
+		const hash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", blob)));
+		this.server.blobs.set(hash, blob.slice());
+		this.server.uploads++;
+		return hash;
+	}
+
+	download(hash: string): Promise<Bytes> {
+		this.check();
+		const blob = this.server.blobs.get(hash);
+		return blob ? Promise.resolve(blob.slice()) : Promise.reject(new Error("blob not found"));
+	}
+
+	versions(fileId: string): Promise<RemoteRecord[]> {
+		this.check();
+		return Promise.resolve(structuredClone(this.server.history.get(fileId) ?? []));
+	}
+}

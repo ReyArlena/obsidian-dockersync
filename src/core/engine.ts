@@ -1,0 +1,721 @@
+// The sync engine. It compares the vault with what it knew at the last sync,
+// pulls what changed on the server, and pushes what changed here.
+//
+// The server never merges: it accepts a push only if it is based on the
+// version the server has. Everything else is settled here.
+
+import { Bytes, fromUtf8, newId, utf8 } from "../crypto/bytes";
+import { Meta, VaultKeys } from "../crypto/format";
+import { mergeText } from "./merge";
+import { conflictPath, isMergeable } from "./paths";
+import {
+	ConflictNote,
+	Entry,
+	FileStat,
+	PushChange,
+	PushResult,
+	Remote,
+	RemoteRecord,
+	StateStore,
+	VaultFs,
+} from "./types";
+
+const MAX_ROUNDS = 6;
+const BATCH_SIZE = 100;
+/** Deleting at least this many files, and more than this share of the vault, needs a confirmation. */
+const MASS_DELETE_MIN = 20;
+const MASS_DELETE_SHARE = 0.25;
+
+export interface EngineOptions {
+	fs: VaultFs;
+	store: StateStore;
+	remote: Remote;
+	keys: VaultKeys;
+	/** Name of this device, used in the names of conflict copies. */
+	deviceName: string;
+	/** Paths that are not synced. */
+	isExcluded?: (path: string) => boolean;
+	/** Largest file in bytes that is uploaded. */
+	maxFileSize?: number;
+	now?: () => number;
+	log?: (message: string) => void;
+	onProgress?: (progress: Progress) => void;
+}
+
+export interface Progress {
+	phase: "scanning" | "pulling" | "pushing";
+	done: number;
+	total: number;
+}
+
+export interface SyncOptions {
+	/** Push deletions even when there are unusually many. */
+	allowMassDelete?: boolean;
+}
+
+export interface SyncReport {
+	/** Changes from the server that were applied. */
+	pulled: number;
+	/** Changes of this device that the server accepted. */
+	pushed: number;
+	/** Conflicts settled by keeping both versions. */
+	conflicts: ConflictNote[];
+	errors: string[];
+	/** Deletions that were not pushed because there were unusually many. */
+	heldDeletes: number;
+}
+
+/** How a file compares to what was known at the last sync. */
+type LocalStatus =
+	| { kind: "clean" }
+	| { kind: "modified" }
+	| { kind: "missing" }
+	| { kind: "moved"; to: string; modified: boolean };
+
+interface Scan {
+	status: Map<string, LocalStatus>;
+	/** Files the engine has no entry for: new on this device. */
+	untracked: Set<string>;
+}
+
+interface Prepared {
+	change: PushChange;
+	/** The entry to keep if the change is accepted, or null for a deletion. */
+	after: Omit<Entry, "version"> | null;
+	entry: Entry | null;
+}
+
+const CLEAN: LocalStatus = { kind: "clean" };
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function decode(data: Uint8Array): string | null {
+	try {
+		return fromUtf8(data);
+	} catch {
+		return null;
+	}
+}
+
+/** Size of the encrypted blob for a plaintext of `length` bytes. */
+function sealedSize(length: number): number {
+	const chunk = 1024 * 1024;
+	return 8 + length + Math.max(1, Math.ceil(length / chunk)) * 28;
+}
+
+export class SyncEngine {
+	private readonly fs: VaultFs;
+	private readonly store: StateStore;
+	private readonly remote: Remote;
+	private readonly keys: VaultKeys;
+	private readonly options: EngineOptions;
+
+	private entries = new Map<string, Entry>();
+	/** Where each tracked file is on disk right now, to its id. */
+	private where = new Map<string, string>();
+	private seq = 0;
+	private conflictNotes: ConflictNote[] = [];
+	/** Renames reported from outside since the last scan. */
+	private renames: [string, string][] = [];
+	private warned = new Set<string>();
+	private running: Promise<SyncReport> | null = null;
+
+	private constructor(options: EngineOptions) {
+		this.options = options;
+		this.fs = options.fs;
+		this.store = options.store;
+		this.remote = options.remote;
+		this.keys = options.keys;
+	}
+
+	static async open(options: EngineOptions): Promise<SyncEngine> {
+		const engine = new SyncEngine(options);
+		const state = await options.store.load();
+		engine.seq = state.seq;
+		engine.conflictNotes = [...state.conflicts];
+		for (const entry of state.entries) {
+			engine.entries.set(entry.id, entry);
+			engine.where.set(entry.at ?? entry.path, entry.id);
+		}
+		return engine;
+	}
+
+	get conflicts(): readonly ConflictNote[] {
+		return this.conflictNotes;
+	}
+
+	get fileCount(): number {
+		return this.entries.size;
+	}
+
+	/** The entry of the file at a path, if it is synced. */
+	entryAt(path: string): Entry | undefined {
+		const id = this.where.get(path);
+		return id ? this.entries.get(id) : undefined;
+	}
+
+	/** Tells the engine a file was renamed, so it is not seen as deleted and created. */
+	noteRename(from: string, to: string): void {
+		this.renames.push([from, to]);
+	}
+
+	async dismissConflict(copy: string): Promise<void> {
+		this.conflictNotes = this.conflictNotes.filter((note) => note.copy !== copy);
+		await this.store.removeConflict(copy);
+	}
+
+	/** Runs one sync. A call while a sync is running returns that sync. */
+	sync(options: SyncOptions = {}): Promise<SyncReport> {
+		this.running ??= this.run(options).finally(() => {
+			this.running = null;
+		});
+		return this.running;
+	}
+
+	private excluded(path: string): boolean {
+		return this.options.isExcluded?.(path) ?? false;
+	}
+
+	private now(): number {
+		return this.options.now?.() ?? Date.now();
+	}
+
+	private log(message: string): void {
+		this.options.log?.(message);
+	}
+
+	private async run(options: SyncOptions): Promise<SyncReport> {
+		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], errors: [], heldDeletes: 0 };
+		for (let round = 1; round <= MAX_ROUNDS; round++) {
+			this.options.onProgress?.({ phase: "scanning", done: 0, total: 0 });
+			let scan = await this.scan();
+			if ((await this.pull(scan, report)) > 0) scan = await this.scan();
+			const again = await this.push(scan, options, report);
+			if (!again) return report;
+		}
+		report.errors.push("Some changes could not be settled yet. They are tried again on the next sync.");
+		return report;
+	}
+
+	// Local state
+
+	private async setEntry(entry: Entry): Promise<void> {
+		const previous = this.entries.get(entry.id);
+		if (previous) {
+			const old = previous.at ?? previous.path;
+			if (this.where.get(old) === entry.id) this.where.delete(old);
+		}
+		if (entry.at === undefined || entry.at === entry.path) delete entry.at;
+		this.entries.set(entry.id, entry);
+		this.where.set(entry.at ?? entry.path, entry.id);
+		await this.store.putEntry(entry);
+	}
+
+	private async dropEntry(entry: Entry): Promise<void> {
+		const here = entry.at ?? entry.path;
+		if (this.where.get(here) === entry.id) this.where.delete(here);
+		this.entries.delete(entry.id);
+		await this.store.deleteEntry(entry.id);
+	}
+
+	/** Whether the file still has the content of the entry. Reads it only if size or time changed. */
+	private async matches(entry: Entry, stat: FileStat): Promise<boolean> {
+		if (stat.mtime === entry.mtime && stat.size === entry.size) return true;
+		if (entry.tag === "") return false;
+		const tag = await this.keys.contentTag(await this.fs.read(stat.path));
+		if (tag !== entry.tag) return false;
+		// Same content with a new time, for example after a copy of the vault.
+		await this.setEntry({ ...entry, mtime: stat.mtime, size: stat.size });
+		return true;
+	}
+
+	private async applyRenameHints(): Promise<void> {
+		const hints = this.renames;
+		this.renames = [];
+		for (const [from, to] of hints) {
+			const id = this.where.get(from);
+			const entry = id ? this.entries.get(id) : undefined;
+			// Renames the engine made itself are already recorded.
+			if (entry && !this.where.has(to)) await this.setEntry({ ...entry, at: to });
+		}
+	}
+
+	/** Compares every file with what was known at the last sync. */
+	private async scan(): Promise<Scan> {
+		await this.applyRenameHints();
+		const listed = new Map<string, FileStat>();
+		for (const stat of await this.fs.list()) {
+			if (!this.excluded(stat.path)) listed.set(stat.path, stat);
+		}
+
+		const status = new Map<string, LocalStatus>();
+		const missing: Entry[] = [];
+		for (const entry of [...this.entries.values()]) {
+			const here = entry.at ?? entry.path;
+			if (this.excluded(here)) {
+				status.set(entry.id, CLEAN);
+				continue;
+			}
+			const stat = listed.get(here);
+			if (!stat) {
+				missing.push(entry);
+				continue;
+			}
+			listed.delete(here);
+			const same = await this.matches(entry, stat);
+			if (entry.at) status.set(entry.id, { kind: "moved", to: entry.at, modified: !same });
+			else status.set(entry.id, same ? CLEAN : { kind: "modified" });
+		}
+
+		const untracked = new Set(listed.keys());
+		await this.findRenames(missing, untracked, listed, status);
+		for (const entry of missing) {
+			if (!status.has(entry.id)) status.set(entry.id, { kind: "missing" });
+		}
+		return { status, untracked };
+	}
+
+	/**
+	 * A file that is gone and a new file with the same content are one file
+	 * that was renamed, for example while Obsidian was closed.
+	 */
+	private async findRenames(
+		missing: Entry[],
+		untracked: Set<string>,
+		listed: Map<string, FileStat>,
+		status: Map<string, LocalStatus>,
+	): Promise<void> {
+		if (missing.length === 0 || untracked.size === 0) return;
+		const sizes = new Set(missing.map((entry) => entry.size));
+		const byTag = new Map<string, string[]>();
+		for (const path of untracked) {
+			const stat = listed.get(path);
+			if (!stat || stat.size === 0 || !sizes.has(stat.size)) continue;
+			const tag = await this.keys.contentTag(await this.fs.read(path));
+			byTag.set(tag, [...(byTag.get(tag) ?? []), path]);
+		}
+		const wanted = new Map<string, number>();
+		for (const entry of missing) wanted.set(entry.tag, (wanted.get(entry.tag) ?? 0) + 1);
+
+		for (const entry of missing) {
+			const candidates = byTag.get(entry.tag) ?? [];
+			// Only when there is no doubt which file became which.
+			if (candidates.length !== 1 || wanted.get(entry.tag) !== 1) continue;
+			const to = candidates[0]!;
+			await this.setEntry({ ...entry, at: to });
+			untracked.delete(to);
+			status.set(entry.id, { kind: "moved", to, modified: false });
+		}
+	}
+
+	/** The status of one file right now, in case it changed since the scan. */
+	private async recheck(entry: Entry, scan: Scan): Promise<LocalStatus> {
+		const known = scan.status.get(entry.id) ?? CLEAN;
+		if (known.kind !== "clean") return known;
+		const stat = await this.fs.stat(entry.at ?? entry.path);
+		if (!stat) return { kind: "missing" };
+		return (await this.matches(entry, stat)) ? CLEAN : { kind: "modified" };
+	}
+
+	/** A path next to `path` that is not in use, for a conflict copy. */
+	private async freePath(path: string): Promise<string> {
+		for (let attempt = 1; ; attempt++) {
+			const candidate = conflictPath(path, this.options.deviceName, this.now(), attempt);
+			if (!this.where.has(candidate) && !(await this.fs.stat(candidate))) return candidate;
+		}
+	}
+
+	/** Moves whatever is at `path` aside, so another file can take the path. */
+	private async vacate(path: string, scan: Scan): Promise<void> {
+		if (!(await this.fs.stat(path))) return;
+		const aside = await this.freePath(path);
+		await this.fs.rename(path, aside);
+		const id = this.where.get(path);
+		const entry = id ? this.entries.get(id) : undefined;
+		if (entry) {
+			const before = scan.status.get(entry.id);
+			const modified = before?.kind === "modified" || (before?.kind === "moved" && before.modified);
+			await this.setEntry({ ...entry, at: aside });
+			scan.status.set(entry.id, { kind: "moved", to: aside, modified: modified ?? false });
+		} else {
+			scan.untracked.delete(path);
+			scan.untracked.add(aside);
+		}
+		this.log(`moved ${path} aside to ${aside}`);
+	}
+
+	/** Saves this device's version of a file next to it and notes the conflict. */
+	private async keepCopy(path: string, mine: Bytes, scan: Scan, report: SyncReport): Promise<void> {
+		const copy = await this.freePath(path);
+		await this.fs.write(copy, mine);
+		scan.untracked.add(copy);
+		const note: ConflictNote = { path, copy, time: this.now() };
+		this.conflictNotes.push(note);
+		report.conflicts.push(note);
+		await this.store.addConflict(note);
+		this.log(`conflict in ${path}: this device's version is kept as ${copy}`);
+	}
+
+	// Pulling
+
+	private async fetch(record: { id: string; blob: string | null }): Promise<Bytes> {
+		if (!record.blob) throw new Error("the server sent a file without content");
+		return this.keys.decryptBlob(record.id, await this.remote.download(record.blob));
+	}
+
+	/** Applies everything that changed on the server. Returns how many changes were applied. */
+	private async pull(scan: Scan, report: SyncReport): Promise<number> {
+		let applied = 0;
+		// The sequence number is only moved past changes that were applied, so a
+		// failed one is fetched again next time.
+		let failedAt: number | null = null;
+		for (let since = this.seq; ; ) {
+			const page = await this.remote.changes(since);
+			let done = 0;
+			for (const record of page.changes) {
+				this.options.onProgress?.({ phase: "pulling", done: done++, total: page.changes.length });
+				try {
+					if (await this.applyRemote(record, scan, report)) applied++;
+				} catch (error) {
+					failedAt ??= record.seq;
+					report.errors.push(`Could not apply a change from the server: ${describe(error)}`);
+				}
+			}
+			since = page.next;
+			const safe = failedAt === null ? since : Math.min(since, failedAt - 1);
+			if (safe > this.seq) {
+				this.seq = safe;
+				await this.store.setSeq(safe);
+			}
+			if (!page.more) break;
+		}
+		report.pulled += applied;
+		return applied;
+	}
+
+	/** Applies one version from the server. Returns false if there was nothing to do. */
+	private async applyRemote(record: RemoteRecord, scan: Scan, report: SyncReport): Promise<boolean> {
+		const entry = this.entries.get(record.id);
+		if (entry && record.version <= entry.version) return false;
+		const meta = await this.keys.decryptMeta(record.id, record.meta);
+
+		if (!entry) {
+			if (record.deleted || this.excluded(meta.path)) return false;
+			await this.install(record, meta, scan, report);
+			return true;
+		}
+		if (this.excluded(entry.at ?? entry.path)) return false;
+
+		const status = await this.recheck(entry, scan);
+		const here = entry.at ?? entry.path;
+		const edited = status.kind === "modified" || (status.kind === "moved" && status.modified);
+
+		if (record.deleted) {
+			if (status.kind === "missing") {
+				await this.dropEntry(entry);
+			} else if (!edited) {
+				await this.fs.remove(here);
+				await this.dropEntry(entry);
+			} else {
+				// Edited here after the version that was deleted elsewhere: the
+				// edit wins. With no tag the file counts as changed and is pushed.
+				await this.setEntry({ ...entry, version: record.version, tag: "", blob: "" });
+				scan.status.set(entry.id, status);
+			}
+			return true;
+		}
+
+		const pathChanged = meta.path !== entry.path;
+		const contentChanged = record.blob !== entry.blob;
+		let target = meta.path;
+		let dirty = false;
+
+		if (status.kind === "missing") {
+			// Deleted here, changed elsewhere: the change wins and the file comes back.
+			await this.vacate(target, scan);
+			await this.fs.write(target, await this.fetch(record), meta.mtime);
+		} else {
+			// A rename made here stays, unless the file was renamed elsewhere too.
+			if (status.kind === "moved" && !pathChanged) target = here;
+			if (here !== target) {
+				await this.vacate(target, scan);
+				await this.fs.rename(here, target);
+			}
+			if (!contentChanged) dirty = edited;
+			else if (edited) dirty = await this.settle(entry, target, record, meta, scan, report);
+			else await this.fs.write(target, await this.fetch(record), meta.mtime);
+		}
+
+		const stat = await this.fs.stat(target);
+		if (!stat) throw new Error(`${target} disappeared while it was being synced`);
+		await this.setEntry({
+			id: record.id,
+			path: meta.path,
+			at: target,
+			version: record.version,
+			tag: meta.tag,
+			blob: record.blob ?? "",
+			// Without a matching time and size the next scan compares the content.
+			mtime: dirty ? -1 : stat.mtime,
+			size: dirty ? -1 : stat.size,
+		});
+		if (target !== meta.path) scan.status.set(record.id, { kind: "moved", to: target, modified: dirty });
+		else scan.status.set(record.id, dirty ? { kind: "modified" } : CLEAN);
+		return true;
+	}
+
+	/** Brings a file to this device that it does not have yet. */
+	private async install(record: RemoteRecord, meta: Meta, scan: Scan, report: SyncReport): Promise<void> {
+		const path = meta.path;
+		const clean = async (stat: FileStat): Promise<void> => {
+			await this.setEntry({
+				id: record.id,
+				path,
+				version: record.version,
+				tag: meta.tag,
+				blob: record.blob ?? "",
+				mtime: stat.mtime,
+				size: stat.size,
+			});
+			scan.untracked.delete(path);
+			scan.status.set(record.id, CLEAN);
+		};
+
+		const occupant = await this.fs.stat(path);
+		if (occupant && this.where.has(path)) {
+			await this.vacate(path, scan);
+		} else if (occupant) {
+			// A file was made at the same path on this device and on another.
+			const mine = await this.fs.read(path);
+			if ((await this.keys.contentTag(mine)) === meta.tag) return clean(occupant);
+			const theirs = await this.fetch(record);
+			if (theirs.length === 0 && mine.length > 0) {
+				// Theirs is empty: treat this device's file as an edit of it.
+				await clean({ path, mtime: -1, size: -1 });
+				scan.status.set(record.id, { kind: "modified" });
+				return;
+			}
+			if (mine.length > 0) await this.keepCopy(path, mine, scan, report);
+			return clean(await this.fs.write(path, theirs, meta.mtime));
+		}
+		return clean(await this.fs.write(path, await this.fetch(record), meta.mtime));
+	}
+
+	/**
+	 * A file changed both here and on the server. Merges text when the changes
+	 * do not overlap, otherwise keeps this device's version as a copy. Returns
+	 * whether the file now differs from the server's version.
+	 */
+	private async settle(
+		entry: Entry,
+		path: string,
+		record: RemoteRecord,
+		meta: Meta,
+		scan: Scan,
+		report: SyncReport,
+	): Promise<boolean> {
+		const mine = await this.fs.read(path);
+		if ((await this.keys.contentTag(mine)) === meta.tag) return false;
+		const theirs = await this.fetch(record);
+
+		if (isMergeable(path)) {
+			const base = await this.fetchBase(entry);
+			const baseText = base ? decode(base) : null;
+			const mineText = decode(mine);
+			const theirText = decode(theirs);
+			if (baseText !== null && mineText !== null && theirText !== null) {
+				const merged = mergeText(baseText, mineText, theirText);
+				if (merged.clean) {
+					const data = utf8(merged.text);
+					if (sameBytes(data, theirs)) {
+						await this.fs.write(path, theirs, meta.mtime);
+						return false;
+					}
+					if (!sameBytes(data, mine)) await this.fs.write(path, data);
+					this.log(`merged changes from another device into ${path}`);
+					return true;
+				}
+			}
+		}
+
+		await this.keepCopy(path, mine, scan, report);
+		await this.fs.write(path, theirs, meta.mtime);
+		return false;
+	}
+
+	/** The content both sides started from, if the server still has it. */
+	private async fetchBase(entry: Entry): Promise<Bytes | null> {
+		if (!entry.blob) return null;
+		try {
+			return await this.fetch(entry);
+		} catch {
+			return null;
+		}
+	}
+
+	// Pushing
+
+	/** Pushes what changed on this device. Returns whether another round is needed. */
+	private async push(scan: Scan, options: SyncOptions, report: SyncReport): Promise<boolean> {
+		let deletions: Entry[] = [];
+		const writes: { entry: Entry | null; path: string }[] = [];
+		for (const entry of this.entries.values()) {
+			const status = scan.status.get(entry.id);
+			if (!status || status.kind === "clean" || this.excluded(entry.at ?? entry.path)) continue;
+			if (status.kind === "missing") deletions.push(entry);
+			else writes.push({ entry, path: status.kind === "moved" ? status.to : entry.path });
+		}
+		for (const path of scan.untracked) writes.push({ entry: null, path });
+
+		const many = deletions.length >= MASS_DELETE_MIN && deletions.length > this.entries.size * MASS_DELETE_SHARE;
+		if (many && !options.allowMassDelete) {
+			report.heldDeletes = deletions.length;
+			deletions = [];
+		}
+
+		const total = deletions.length + writes.length;
+		let done = 0;
+		let again = false;
+		let batch: Prepared[] = [];
+		const flush = async (): Promise<void> => {
+			if (batch.length === 0) return;
+			const sent = batch;
+			batch = [];
+			const results = await this.remote.push(sent.map((item) => item.change));
+			for (let i = 0; i < sent.length; i++) {
+				const result = results[i];
+				if (!result) throw new Error("the server answered with fewer results than changes");
+				if (await this.finish(sent[i]!, result, scan, report)) again = true;
+			}
+		};
+		const add = async (prepared: Prepared | null): Promise<void> => {
+			this.options.onProgress?.({ phase: "pushing", done: done++, total });
+			if (prepared) batch.push(prepared);
+			if (batch.length >= BATCH_SIZE) await flush();
+		};
+
+		// Deletions first: they free paths that renames in the same batch may want.
+		for (const entry of deletions) await add(await this.prepareDelete(entry));
+		for (const write of writes) {
+			try {
+				await add(await this.prepareWrite(write.entry, write.path, report));
+			} catch (error) {
+				report.errors.push(`Could not upload ${write.path}: ${describe(error)}`);
+			}
+		}
+		await flush();
+		return again;
+	}
+
+	private async prepareDelete(entry: Entry): Promise<Prepared> {
+		const meta: Meta = { path: entry.path, mtime: this.now(), size: 0, tag: entry.tag };
+		return {
+			entry,
+			after: null,
+			change: {
+				id: entry.id,
+				base_version: entry.version,
+				deleted: true,
+				path_tag: await this.keys.pathTag(entry.path),
+				meta: await this.keys.encryptMeta(entry.id, meta),
+			},
+		};
+	}
+
+	private async prepareWrite(entry: Entry | null, path: string, report: SyncReport): Promise<Prepared | null> {
+		const stat = await this.fs.stat(path);
+		if (!stat) return null;
+		const limit = this.options.maxFileSize;
+		if (limit !== undefined && sealedSize(stat.size) > limit) {
+			if (!this.warned.has(path)) report.errors.push(`${path} is larger than the server allows and is not synced.`);
+			this.warned.add(path);
+			return null;
+		}
+
+		const data = await this.fs.read(path);
+		const tag = await this.keys.contentTag(data);
+		if (entry && tag === entry.tag && path === entry.path) {
+			// Nothing changed after all.
+			await this.setEntry({ ...entry, mtime: stat.mtime, size: stat.size });
+			return null;
+		}
+
+		const id = entry?.id ?? newId();
+		let blob = entry && tag === entry.tag ? entry.blob : "";
+		if (!blob) blob = await this.remote.upload(await this.keys.encryptBlob(id, data));
+		const meta: Meta = { path, mtime: stat.mtime, size: data.length, tag };
+		return {
+			entry,
+			after: { id, path, tag, blob, mtime: stat.mtime, size: stat.size },
+			change: {
+				id,
+				base_version: entry?.version ?? 0,
+				path_tag: await this.keys.pathTag(path),
+				meta: await this.keys.encryptMeta(id, meta),
+				blob,
+				size: sealedSize(data.length),
+			},
+		};
+	}
+
+	/** Handles the server's answer to one change. Returns whether another round is needed. */
+	private async finish(prepared: Prepared, result: PushResult, scan: Scan, report: SyncReport): Promise<boolean> {
+		const { entry, after, change } = prepared;
+		const accept = async (version: number): Promise<void> => {
+			if (after) await this.setEntry({ ...after, version });
+			else if (entry) await this.dropEntry(entry);
+			if (after) scan.untracked.delete(after.path);
+			scan.status.set(change.id, CLEAN);
+			report.pushed++;
+		};
+
+		switch (result.status) {
+			case "ok":
+				await accept(result.version);
+				return false;
+
+			case "conflict": {
+				const current = result.current;
+				if (!current) {
+					// The server does not have this file at all. Offer it as new.
+					if (!after && entry) await this.dropEntry(entry);
+					else if (entry) await this.setEntry({ ...entry, version: 0, tag: "", blob: "" });
+					return after !== null;
+				}
+				// The answer to an earlier push was lost: this is our own change.
+				if (current.meta === change.meta && (current.blob ?? undefined) === change.blob) {
+					await accept(current.version);
+					return false;
+				}
+				await this.applyRemote(current, scan, report);
+				return true;
+			}
+
+			case "path_taken": {
+				const other = this.entries.get(result.other.id);
+				if (!other || other.version < result.other.version) {
+					// A file this device has not pulled yet has the path.
+					await this.applyRemote(result.other, scan, report);
+					return true;
+				}
+				const pending = scan.status.get(other.id);
+				if (pending && pending.kind !== "clean") return true;
+				// Two files really want the same path. This one steps aside.
+				if (after) await this.vacate(after.path, scan);
+				return true;
+			}
+
+			case "invalid":
+				report.errors.push(`The server refused a change to ${after?.path ?? entry?.path}: ${result.message}`);
+				// A blob the server does not have is uploaded again next time.
+				if (entry && after) await this.setEntry({ ...entry, blob: "", tag: "" });
+				return false;
+		}
+	}
+}
+
+function describe(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}

@@ -1,0 +1,376 @@
+import { describe, expect, test } from "bun:test";
+
+import { pair, World } from "./support/devices";
+
+describe("basics", () => {
+	test("a new file reaches the other device, with its time", async () => {
+		const { a, b } = await pair();
+		a.fs.put("Notes/Idea.md", "first");
+		const pushed = await a.syncClean();
+		expect(pushed).toMatchObject({ pushed: 1, pulled: 0 });
+		const pulled = await b.syncClean();
+		expect(pulled).toMatchObject({ pushed: 0, pulled: 1 });
+		expect(b.fs.snapshot()).toEqual({ "Notes/Idea.md": "first" });
+		expect(b.fs.files.get("Notes/Idea.md")!.mtime).toBe(a.fs.files.get("Notes/Idea.md")!.mtime);
+	});
+
+	test("a sync with nothing to do does nothing", async () => {
+		const { world, a, b } = await pair({ "a.md": "one", "b.md": "two" });
+		const uploads = world.server.uploads;
+		const writes = a.fs.writes + b.fs.writes;
+		for (const device of [a, b, a]) {
+			expect(await device.syncClean()).toMatchObject({ pushed: 0, pulled: 0 });
+		}
+		expect(world.server.uploads).toBe(uploads);
+		expect(a.fs.writes + b.fs.writes).toBe(writes);
+	});
+
+	test("edits, deletions and renames travel", async () => {
+		const { world, a, b } = await pair({ "a.md": "one", "b.md": "two", "c.md": "three" });
+		a.fs.put("a.md", "one, edited");
+		a.fs.delete("b.md");
+		a.fs.move("c.md", "Folder/c.md");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "one, edited", "Folder/c.md": "three" });
+		expect(b.fs.trash).toEqual(["b.md"]);
+	});
+
+	test("a rename does not upload the content again", async () => {
+		const { world, a, b } = await pair({ "a.md": "content" });
+		const uploads = world.server.uploads;
+		a.fs.move("a.md", "renamed.md");
+		await world.settle();
+		expect(world.server.uploads).toBe(uploads);
+		expect(b.fs.snapshot()).toEqual({ "renamed.md": "content" });
+		// Still the same file, with its history.
+		expect(world.server.files.size).toBe(1);
+	});
+
+	test("a rename with an edit is one file when the rename was reported", async () => {
+		const { world, a, b } = await pair({ "a.md": "content" });
+		a.fs.move("a.md", "renamed.md");
+		a.fs.put("renamed.md", "content, edited");
+		a.engine.noteRename("a.md", "renamed.md");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "renamed.md": "content, edited" });
+		expect(world.server.files.size).toBe(1);
+	});
+
+	test("state survives a restart", async () => {
+		const { world, a, b } = await pair({ "a.md": "one" });
+		await a.restart();
+		await b.restart();
+		expect(await a.syncClean()).toMatchObject({ pushed: 0, pulled: 0 });
+		b.fs.put("a.md", "two");
+		await world.settle();
+		expect(a.fs.text("a.md")).toBe("two");
+	});
+
+	test("changes arrive in pages", async () => {
+		const world = new World();
+		const a = await world.device("Laptop");
+		for (let i = 0; i < 25; i++) a.fs.put(`note ${i}.md`, `text ${i}`);
+		await a.syncClean();
+		world.server.pageSize = 7;
+		const b = await world.device("Phone");
+		expect(await b.syncClean()).toMatchObject({ pulled: 25 });
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+	});
+
+	test("excluded paths stay on the device and are not deleted elsewhere when excluded later", async () => {
+		const { world, a, b } = await pair({ "keep.md": "kept", "Private/diary.md": "synced before" });
+		a.isExcluded = (path) => path.startsWith("Private/");
+		a.fs.put("Private/new.md", "never uploaded");
+		a.fs.delete("Private/diary.md");
+		await world.settle();
+		// Removing an excluded file is not a deletion for the other device.
+		expect(b.fs.snapshot()).toEqual({ "keep.md": "kept", "Private/diary.md": "synced before" });
+		b.fs.put("Private/diary.md", "changed elsewhere");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "keep.md": "kept", "Private/new.md": "never uploaded" });
+	});
+});
+
+describe("both devices changed the same file", () => {
+	test("edits to different lines are merged", async () => {
+		const { world, a, b } = await pair({ "list.md": "alpha\nbravo\ncharlie\ndelta\n" });
+		a.fs.put("list.md", "ALPHA\nbravo\ncharlie\ndelta\n");
+		b.fs.put("list.md", "alpha\nbravo\ncharlie\ndelta\necho\n");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "list.md": "ALPHA\nbravo\ncharlie\ndelta\necho\n" });
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+		expect(a.engine.conflicts).toEqual([]);
+	});
+
+	test("the same edit on both sides is no conflict", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "two\n");
+		b.fs.put("a.md", "two\n");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "two\n" });
+		expect(b.fs.snapshot()).toEqual({ "a.md": "two\n" });
+	});
+
+	test("edits to the same line keep both versions", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "laptop\n");
+		b.fs.put("a.md", "phone\n");
+		await a.syncClean();
+		const report = await b.syncClean();
+		expect(report.conflicts).toHaveLength(1);
+		await world.settle();
+
+		const [copy] = b.copies();
+		expect(copy).toMatch(/^a \(conflict, Phone, \d{4}-\d\d-\d\d \d\d\.\d\d\)\.md$/);
+		// The version that reached the server first stays as the note.
+		expect(b.fs.snapshot()).toEqual({ "a.md": "laptop\n", [copy!]: "phone\n" });
+		// The copy is a normal file and reaches the other device too.
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		expect(b.engine.conflicts).toMatchObject([{ path: "a.md", copy }]);
+		expect(a.engine.conflicts).toEqual([]);
+	});
+
+	test("without the common version there is nothing to merge with", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\ntwo\n" });
+		a.fs.put("a.md", "ONE\ntwo\n");
+		await a.syncClean();
+		world.server.pruneHistory();
+		b.fs.put("a.md", "one\ntwo\nthree\n");
+		await world.settle();
+		const [copy] = b.copies();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "ONE\ntwo\n", [copy!]: "one\ntwo\nthree\n" });
+	});
+
+	test("files that are not text are never merged", async () => {
+		const { world, a, b } = await pair({ "board.canvas": '{"nodes":[]}\n' });
+		a.fs.put("board.canvas", '{"nodes":[1]}\n');
+		b.fs.put("board.canvas", '{"nodes":[]}\n{"edges":[]}\n');
+		await a.syncClean();
+		await world.settle();
+		const [copy] = b.copies();
+		expect(copy).toEndWith(".canvas");
+		expect(b.fs.text("board.canvas")).toBe('{"nodes":[1]}\n');
+		expect(b.fs.text(copy!)).toBe('{"nodes":[]}\n{"edges":[]}\n');
+	});
+
+	test("a change that arrives during a push is merged, not overwritten", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\ntwo\nthree\n" });
+		a.fs.put("a.md", "ONE\ntwo\nthree\n");
+		b.fs.put("a.md", "one\ntwo\nTHREE\n");
+		// The phone's push lands between the laptop's pull and its push.
+		a.remote.beforePush = async () => {
+			await b.syncClean();
+		};
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "ONE\ntwo\nTHREE\n" });
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+	});
+
+	test("a push whose answer was lost is not a conflict with itself", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "two\n");
+		a.remote.loseNextAnswer = true;
+		expect(a.sync()).rejects.toThrow("connection lost");
+		await a.syncClean();
+		await world.settle();
+		expect(a.copies()).toEqual([]);
+		expect(b.fs.snapshot()).toEqual({ "a.md": "two\n" });
+		expect(world.server.files.values().next().value!.version).toBe(2);
+	});
+});
+
+describe("delete, rename and create against each other", () => {
+	test("an edit wins over a deletion on the other device", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.delete("a.md");
+		b.fs.put("a.md", "edited\n");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "edited\n" });
+		expect(b.fs.snapshot()).toEqual({ "a.md": "edited\n" });
+	});
+
+	test("an edit wins over a deletion that it has not seen", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "edited\n");
+		b.fs.delete("a.md");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "edited\n" });
+		expect(b.fs.snapshot()).toEqual({ "a.md": "edited\n" });
+	});
+
+	test("deleted on both devices stays deleted", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n" });
+		a.fs.delete("a.md");
+		b.fs.delete("a.md");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "b.md": "two\n" });
+		expect(b.fs.snapshot()).toEqual({ "b.md": "two\n" });
+	});
+
+	test("a rename on one device and an edit on the other both apply", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.move("a.md", "renamed.md");
+		b.fs.put("a.md", "edited\n");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "renamed.md": "edited\n" });
+		expect(b.fs.snapshot()).toEqual({ "renamed.md": "edited\n" });
+
+		// And the other way round: the edit reaches the server first.
+		a.fs.put("renamed.md", "edited again\n");
+		b.fs.move("renamed.md", "final.md");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "final.md": "edited again\n" });
+		expect(b.fs.snapshot()).toEqual({ "final.md": "edited again\n" });
+		expect(world.server.files.size).toBe(1);
+	});
+
+	test("renamed differently on both devices: the first one wins", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.move("a.md", "laptop.md");
+		b.fs.move("a.md", "phone.md");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "laptop.md": "one\n" });
+		expect(b.fs.snapshot()).toEqual({ "laptop.md": "one\n" });
+	});
+
+	test("the same new file on both devices is one file", async () => {
+		const { world, a, b } = await pair();
+		a.fs.put("Daily/2026-12-17.md", "# Today\n");
+		b.fs.put("Daily/2026-12-17.md", "# Today\n");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "Daily/2026-12-17.md": "# Today\n" });
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+		expect(world.server.files.size).toBe(1);
+	});
+
+	test("different new files at one path are both kept", async () => {
+		const { world, a, b } = await pair();
+		a.fs.put("Daily.md", "laptop\n");
+		b.fs.put("Daily.md", "phone\n");
+		await a.syncClean();
+		await world.settle();
+		const [copy] = b.copies();
+		expect(b.fs.snapshot()).toEqual({ "Daily.md": "laptop\n", [copy!]: "phone\n" });
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+	});
+
+	test("an empty new file gives way to one with content", async () => {
+		const { world, a, b } = await pair();
+		a.fs.put("Daily.md", "written\n");
+		b.fs.put("Daily.md", "");
+		await a.syncClean();
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "Daily.md": "written\n" });
+
+		// And when the empty one reached the server first, the content still wins.
+		a.fs.put("Other.md", "");
+		b.fs.put("Other.md", "written\n");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.text("Other.md")).toBe("written\n");
+		expect(b.copies()).toEqual([]);
+	});
+
+	test("a path that differs only in case counts as the same path", async () => {
+		const { world, a, b } = await pair();
+		a.fs.put("Note.md", "laptop\n");
+		b.fs.put("note.md", "phone\n");
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		const paths = Object.keys(a.fs.snapshot());
+		expect(paths).toHaveLength(2);
+		expect(paths).toContain("Note.md");
+		expect(new Set(paths.map((path) => path.toLowerCase())).size).toBe(2);
+	});
+
+	test("a file replaced by a new one under the same name", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n" });
+		// On the laptop a.md is deleted and b.md takes its name.
+		a.fs.delete("a.md");
+		a.fs.move("b.md", "a.md");
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "two\n" });
+		expect(b.fs.snapshot()).toEqual({ "a.md": "two\n" });
+	});
+
+	test("two files that swap names", async () => {
+		const { world, a, b } = await pair({ "a.md": "was a\n", "b.md": "was b\n" });
+		a.fs.move("a.md", "tmp.md");
+		a.fs.move("b.md", "a.md");
+		a.fs.move("tmp.md", "b.md");
+		await world.settle();
+		// No content is lost, and both devices agree.
+		expect(Object.values(a.fs.snapshot()).sort()).toEqual(["was a\n", "was b\n"]);
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+	});
+});
+
+describe("safety", () => {
+	test("a mass deletion is held until it is confirmed", async () => {
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 40; i++) files[`note ${i}.md`] = `text ${i}`;
+		const { world, a, b } = await pair(files);
+		for (let i = 0; i < 30; i++) a.fs.delete(`note ${i}.md`);
+
+		const held = await a.syncClean();
+		expect(held).toMatchObject({ heldDeletes: 30, pushed: 0 });
+		await b.syncClean();
+		expect(Object.keys(b.fs.snapshot())).toHaveLength(40);
+
+		const confirmed = await a.syncClean({ allowMassDelete: true });
+		expect(confirmed).toMatchObject({ heldDeletes: 0, pushed: 30 });
+		await world.settle();
+		expect(Object.keys(b.fs.snapshot())).toHaveLength(10);
+	});
+
+	test("a few deletions go through without asking", async () => {
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 40; i++) files[`note ${i}.md`] = `text ${i}`;
+		const { a } = await pair(files);
+		for (let i = 0; i < 5; i++) a.fs.delete(`note ${i}.md`);
+		expect(await a.syncClean()).toMatchObject({ heldDeletes: 0, pushed: 5 });
+	});
+
+	test("nothing is lost when the connection drops", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		a.fs.put("a.md", "two\n");
+		a.fs.put("new.md", "new\n");
+		a.remote.offline = true;
+		expect(a.sync()).rejects.toThrow("offline");
+		expect(a.fs.snapshot()).toEqual({ "a.md": "two\n", "new.md": "new\n" });
+		a.remote.offline = false;
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "two\n", "new.md": "new\n" });
+	});
+
+	test("an empty vault joining a full one downloads and deletes nothing", async () => {
+		const { world, a } = await pair({ "a.md": "one\n", "Folder/b.md": "two\n" });
+		const c = await world.device("Tablet");
+		const report = await c.syncClean();
+		expect(report).toMatchObject({ pulled: 2, pushed: 0 });
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual({ "a.md": "one\n", "Folder/b.md": "two\n" });
+		expect(c.fs.snapshot()).toEqual(a.fs.snapshot());
+	});
+
+	test("a device that already has the same files adopts them without transfers", async () => {
+		const { world, a } = await pair({ "a.md": "one\n", "b.md": "two\n" });
+		const c = await world.device("Tablet");
+		c.fs.put("a.md", "one\n");
+		c.fs.put("b.md", "two, but different here\n");
+		const uploads = world.server.uploads;
+		await world.settle();
+		const [copy] = c.copies();
+		expect(c.fs.snapshot()).toEqual({ "a.md": "one\n", "b.md": "two\n", [copy!]: "two, but different here\n" });
+		expect(a.fs.snapshot()).toEqual(c.fs.snapshot());
+		// Only the copy was uploaded.
+		expect(world.server.uploads).toBe(uploads + 1);
+	});
+});

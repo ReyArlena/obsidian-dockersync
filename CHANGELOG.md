@@ -10,3 +10,6 @@ All notable changes to Docker Sync are documented here. The format follows
 
 - Encryption format version 1, checked against the same test vectors as the server.
 - Six-word passphrases from the EFF large wordlist.
+- Sync engine: pulls and pushes changes, follows renames, merges text that was
+  changed on two devices and keeps both versions when the changes overlap.
+- Exclude list patterns and a guard that holds back unusually large deletions.
