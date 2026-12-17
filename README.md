@@ -52,6 +52,23 @@ settings of community plugins. A phone can leave out what only the desktop needs
   cannot change it, because it has no key.
 - A plugin folder that is a symbolic link is left out unless you switch on syncing of linked folders.
 
+## Sharing a note
+
+If the server has sharing switched on, "Share as web page" in a note's menu publishes the note as a
+page that anyone with the link can read. Nothing else about the vault becomes public.
+
+- A shared page is the one thing that is **not encrypted**: this device renders the note and uploads
+  the page, with the pictures and notes it embeds. Everything you do not share stays encrypted.
+- The page follows the note. A few seconds after an edit has synced, the page is made again.
+- Links to other notes work if those notes are shared too. Otherwise they lead to a page that says
+  the note is not currently shared. Nothing about an unshared note is revealed, not even its name.
+- The link is written to a property of the note (`share` unless you change the name in the settings).
+  The property only shows what the server knows: changing or removing it by hand does not share or
+  unshare anything, and it is put back. A value of your own in that property is left alone in notes
+  that are not shared.
+- "Stop sharing" takes the page down. So does deleting the note.
+- "Show shared notes" in the command palette lists everything that is shared.
+
 ## History
 
 The server keeps older versions of your files and files you deleted, for 30 days unless you change it

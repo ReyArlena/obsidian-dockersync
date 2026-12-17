@@ -5,6 +5,7 @@ import { DeviceInfo } from "../../transport/client";
 import { FIXED_EXCLUDES } from "../settings";
 import { confirm } from "./confirm";
 import { DeletedModal } from "./deleted-modal";
+import { SharesModal } from "./shares-modal";
 import { LogModal } from "./log-modal";
 import { PassphraseModal } from "./passphrase-modal";
 import { ago, bytes, count, summarise } from "./text";
@@ -44,7 +45,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 
 	private currentShape(): string {
 		const { plugin } = this;
-		return `${plugin.configured}|${plugin.client !== null}|${plugin.vaultInfo !== null}`;
+		return `${plugin.configured}|${plugin.client !== null}|${plugin.vaultInfo !== null}|${plugin.shares.base}`;
 	}
 
 	hide(): void {
@@ -75,6 +76,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			{ type: "group", heading: "Syncing", items: this.syncing() },
 			{ type: "group", heading: "Not synced", items: this.notSynced() },
 			{ type: "group", heading: "Obsidian settings", items: this.obsidianSettings() },
+			{ type: "group", heading: "Sharing", items: this.sharing() },
 			{ type: "group", heading: "History", items: this.history() },
 			{ type: "group", heading: "Devices", items: this.deviceRows() },
 			{ type: "group", heading: "Passphrase", items: this.passphrase() },
@@ -279,6 +281,47 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 				"Which community plugins are installed and enabled, and the plugins themselves. A plugin arriving this way runs with the same rights as one you install by hand.",
 			),
 			toggle("syncPluginSettings", "Settings of community plugins", "The settings each community plugin keeps. Docker Sync's own are never synced."),
+		];
+	}
+
+	private sharing(): SettingDefinition[] {
+		const { plugin } = this;
+		return [
+			{
+				name: "Shared notes",
+				desc: "",
+				aliases: ["publish", "web page", "link"],
+				render: (setting) => {
+					const base = plugin.shares.base;
+					setting.setDesc(
+						base === null
+							? "Sharing is not set up on this server. Whoever runs it can switch it on."
+							: `A note you share becomes a web page at ${base} that anyone with the link can read. The page is not encrypted. Share a note from its menu.`,
+					);
+					setting.addButton((button) =>
+						button
+							.setButtonText("Show")
+							.setDisabled(base === null)
+							.onClick(() => plugin.show(new SharesModal(this.app, plugin))),
+					);
+				},
+			},
+			{
+				name: "Property for the link",
+				desc: "The link of a shared note is written to this property of the note, and removed when sharing stops. Changing it by hand does not share or unshare anything: it is put back. Leave empty to keep links out of your notes.",
+				aliases: ["frontmatter"],
+				render: (setting) => {
+					setting.addText((text) =>
+						text
+							.setPlaceholder("share")
+							.setValue(plugin.settings.shareProperty)
+							.onChange(async (value) => {
+								plugin.settings.shareProperty = value.trim();
+								await plugin.saveSettings();
+							}),
+					);
+				},
+			},
 		];
 	}
 

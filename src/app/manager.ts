@@ -52,6 +52,8 @@ export interface ManagerOptions {
 	onStatus?: (status: Status) => void;
 	/** Called after every sync that did something or found a problem. */
 	onReport?: (report: SyncReport) => void;
+	/** The list of shared notes changed on the server. */
+	onShares?: () => void;
 	log?: (message: string) => void;
 	now?: () => number;
 	/** Whether to keep a live connection for instant updates. */
@@ -113,6 +115,7 @@ export class SyncManager {
 							// Our own changes come back as a notice too.
 							if (seq === null || seq > this.engine.sequence) this.schedule(250);
 						},
+						onShares: () => options.onShares?.(),
 						onState: (live) => this.update({ live }),
 						onSignedOut: () => this.signedOut(),
 					});

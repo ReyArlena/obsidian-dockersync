@@ -18,6 +18,8 @@ export interface LiveOptions {
 	token: () => string | null;
 	/** The vault changed on the server, or the connection came (back) up. */
 	onChange: (seq: number | null) => void;
+	/** The list of shared notes changed, or may have while the connection was down. */
+	onShares?: () => void;
 	onState?: (state: LiveState) => void;
 	/** The server refused the token. */
 	onSignedOut?: () => void;
@@ -134,6 +136,10 @@ export class LiveConnection {
 				this.startPing();
 				// Changes may have been missed while the connection was down.
 				this.options.onChange(message.seq ?? null);
+				this.options.onShares?.();
+				break;
+			case "shares":
+				this.options.onShares?.();
 				break;
 			case "change":
 				this.options.onChange(message.seq ?? null);

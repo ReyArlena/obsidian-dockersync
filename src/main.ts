@@ -1,4 +1,4 @@
-import { Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
+import { Menu, Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
 
 import { ConfigChoice, CONFIG_PREFIX, configSynced } from "./app/config-files";
 import { SyncLog } from "./app/log";
@@ -12,15 +12,18 @@ import { obsidianHttp } from "./obsidian/http";
 import { DEFAULT_SETTINGS, FIXED_EXCLUDES, readSettings, Settings } from "./obsidian/settings";
 import { IdbStore } from "./obsidian/state-db";
 import { SymlinkIndex } from "./obsidian/symlinks";
+import { confirm } from "./obsidian/ui/confirm";
 import { DeletedModal } from "./obsidian/ui/deleted-modal";
 import { HistoryModal } from "./obsidian/ui/history-modal";
 import { LogModal } from "./obsidian/ui/log-modal";
 import { MassDeleteModal } from "./obsidian/ui/mass-delete-modal";
 import { DockerSyncSettingTab } from "./obsidian/ui/settings-tab";
 import { SetupModal } from "./obsidian/ui/setup-modal";
+import { SharesModal } from "./obsidian/ui/shares-modal";
 import { StatusModal } from "./obsidian/ui/status-modal";
 import { StatusView } from "./obsidian/ui/status-view";
 import { ObsidianFs } from "./obsidian/vault-fs";
+import { ShareManager } from "./share/shares";
 import { Account, ServerClient, VaultInfo } from "./transport/client";
 
 const STASH_DAYS = 7;
@@ -55,6 +58,8 @@ export default class DockerSyncPlugin extends Plugin {
 			return this.symlinks.skipped(path);
 		},
 	});
+
+	readonly shares = new ShareManager(this);
 
 	manager: SyncManager | null = null;
 	client: ServerClient | null = null;
@@ -121,6 +126,46 @@ export default class DockerSyncPlugin extends Plugin {
 				return true;
 			},
 		});
+		this.addCommand({
+			id: "share-note",
+			name: "Share the current note as a web page",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || file.extension !== "md" || !this.manager || !this.shares.available || this.shares.shareOf(file)) return false;
+				if (!checking) void this.shareNote(file);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "copy-share-link",
+			name: "Copy the share link of the current note",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				const share = file && this.manager ? this.shares.shareOf(file) : null;
+				if (!share) return false;
+				if (!checking) void this.shares.copyLink(share.url);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "stop-sharing",
+			name: "Stop sharing the current note",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.manager || !this.shares.shareOf(file)) return false;
+				if (!checking) void this.stopSharing(file);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "show-shares",
+			name: "Show shared notes",
+			checkCallback: (checking) => {
+				if (!this.manager) return false;
+				if (!checking) this.show(new SharesModal(this.app, this));
+				return true;
+			},
+		});
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, file) => {
 				if (!(file instanceof TFile) || !this.manager) return;
@@ -130,6 +175,12 @@ export default class DockerSyncPlugin extends Plugin {
 						.setIcon("history")
 						.onClick(() => this.show(new HistoryModal(this.app, this, file))),
 				);
+				this.addShareItems(menu, file);
+			}),
+		);
+		this.registerEvent(
+			this.app.metadataCache.on("changed", (file) => {
+				if (this.manager) this.shares.queueProperty(file);
 			}),
 		);
 
@@ -277,6 +328,7 @@ export default class DockerSyncPlugin extends Plugin {
 					beforeSync: () => this.saveOpenNotes(),
 					onStatus: () => this.statusChanged(),
 					onReport: (report) => this.onReport(report),
+					onShares: () => void this.shares.refresh(),
 					log: (message) => this.log.add(message),
 					live: this.settings.liveUpdates,
 					interval: this.settings.syncInterval * 60_000,
@@ -311,6 +363,7 @@ export default class DockerSyncPlugin extends Plugin {
 		this.account = null;
 		this.vaultInfo = null;
 		this.keys = null;
+		this.shares.reset();
 		this.store?.close();
 		this.store = null;
 		this.statusChanged();
@@ -324,6 +377,7 @@ export default class DockerSyncPlugin extends Plugin {
 			if (this.client !== client) return;
 			this.account = account;
 			this.vaultInfo = vaultInfo;
+			void this.shares.refresh();
 			if (vaultInfo.label !== this.settings.vaultLabel) {
 				this.settings.vaultLabel = vaultInfo.label;
 				await this.saveSettings();
@@ -405,6 +459,69 @@ export default class DockerSyncPlugin extends Plugin {
 		this.statusChanged();
 	}
 
+	// Sharing
+
+	private addShareItems(menu: Menu, file: TFile): void {
+		if (file.extension !== "md" || !this.shares.available) return;
+		const share = this.shares.shareOf(file);
+		if (!share) {
+			menu.addItem((item) =>
+				item
+					.setTitle("Share as web page")
+					.setIcon("globe")
+					.onClick(() => void this.shareNote(file)),
+			);
+			return;
+		}
+		menu.addItem((item) =>
+			item
+				.setTitle("Copy share link")
+				.setIcon("link")
+				.onClick(() => void this.shares.copyLink(share.url)),
+		);
+		menu.addItem((item) =>
+			item
+				.setTitle("Stop sharing")
+				.setIcon("globe-lock")
+				.onClick(() => void this.stopSharing(file)),
+		);
+	}
+
+	async shareNote(file: TFile): Promise<void> {
+		const sure = await confirm(this.app, {
+			title: `Share ${file.basename}?`,
+			text: "Anyone with the link can read this note, with the pictures and notes it embeds. The page is stored on the server without encryption, and it is updated when you change the note.",
+			yes: "Share",
+		});
+		if (!sure) return;
+		const notice = new Notice(`Publishing ${file.basename}.`, 0);
+		try {
+			const url = await this.shares.share(file);
+			await navigator.clipboard.writeText(url).catch(() => undefined);
+			new Notice(`${file.basename} is shared. The link is copied.`, 8000);
+		} catch (error) {
+			new Notice(`Could not share ${file.basename}: ${describe(error)}`, 10_000);
+		} finally {
+			notice.hide();
+		}
+	}
+
+	async stopSharing(file: TFile): Promise<void> {
+		const sure = await confirm(this.app, {
+			title: "Stop sharing?",
+			text: `The page of ${file.basename} is taken down and its link stops working. The note itself is not changed.`,
+			yes: "Stop sharing",
+			warning: true,
+		});
+		if (!sure) return;
+		try {
+			await this.shares.unshare(file);
+			new Notice(`${file.basename} is no longer shared.`);
+		} catch (error) {
+			new Notice(`Could not stop sharing: ${describe(error)}`, 10_000);
+		}
+	}
+
 	// Actions
 
 	async syncNow(): Promise<void> {
@@ -482,6 +599,7 @@ export default class DockerSyncPlugin extends Plugin {
 			const names = report.replaced.map((path) => path.slice(path.lastIndexOf("/") + 1)).join(", ");
 			new Notice(`Settings changed on two devices. The other device's were taken for: ${names}. This device's are kept in the stash for a week.`, 15_000);
 		}
+		this.shares.afterSync(report.sent);
 		if (report.heldDeletes > 0 && !this.massDeleteOpen) {
 			this.massDeleteOpen = true;
 			this.show(new MassDeleteModal(this.app, this, report.heldDeletes, () => (this.massDeleteOpen = false)));

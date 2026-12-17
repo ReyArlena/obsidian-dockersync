@@ -79,6 +79,8 @@ export interface SyncReport {
 	replaced: string[];
 	/** Paths on this device that changes from the server wrote to or removed. */
 	changed: string[];
+	/** Paths of files whose new content or name this device sent to the server. */
+	sent: string[];
 	errors: string[];
 	/** Deletions that were not pushed because there were unusually many. */
 	heldDeletes: number;
@@ -268,7 +270,7 @@ export class SyncEngine {
 	}
 
 	private async run(options: SyncOptions): Promise<SyncReport> {
-		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], replaced: [], changed: [], errors: [], heldDeletes: 0 };
+		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], replaced: [], changed: [], sent: [], errors: [], heldDeletes: 0 };
 		for (let round = 1; round <= MAX_ROUNDS; round++) {
 			this.options.onProgress?.({ phase: "scanning", done: 0, total: 0 });
 			let scan = await this.scan();
@@ -767,6 +769,7 @@ export class SyncEngine {
 			if (after) scan.untracked.delete(after.path);
 			scan.status.set(change.id, CLEAN);
 			report.pushed++;
+			if (after) report.sent.push(after.path);
 		};
 
 		switch (result.status) {

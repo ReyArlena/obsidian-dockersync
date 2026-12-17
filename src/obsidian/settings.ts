@@ -21,6 +21,8 @@ export interface Settings {
 	syncAppearance: boolean;
 	syncPlugins: boolean;
 	syncPluginSettings: boolean;
+	/** Name of the property a shared note's link is written to. Empty to leave notes alone. */
+	shareProperty: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -40,6 +42,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	syncAppearance: false,
 	syncPlugins: false,
 	syncPluginSettings: false,
+	shareProperty: "share",
 };
 
 /** Never synced, whatever the exclude list says. */

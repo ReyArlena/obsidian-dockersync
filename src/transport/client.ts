@@ -53,6 +53,8 @@ export interface Account {
 	quota_bytes: number | null;
 	max_file_bytes: number;
 	history_days_max: number;
+	/** Public address of shared notes. Null when the server has sharing switched off. */
+	share_url?: string | null;
 }
 
 export interface DeviceInfo {
@@ -69,6 +71,30 @@ export interface VaultInfo {
 	seq: number;
 	history_days: number;
 	created_at: number;
+}
+
+/** A note published as a public page. */
+export interface ShareInfo {
+	id: string;
+	/** Id of the note. */
+	file: string;
+	link: string;
+	/** Version of the note the page was made from. 0 while nothing is published. */
+	version: number;
+	digest: string;
+	created_at: number;
+	updated_at: number;
+	url: string;
+	/** Names of the embedded files the share has. Only when one share is asked for. */
+	assets?: string[];
+}
+
+export interface SharePage {
+	version: number;
+	title: string;
+	html: string;
+	assets: string[];
+	digest: string;
 }
 
 /** Turns what a person types as the server address into the base of the API. */
@@ -280,5 +306,32 @@ export class VaultRemote implements Remote {
 	/** Deleted files that can still be restored, most recent first. */
 	async deleted(): Promise<RemoteRecord[]> {
 		return (await this.client.call<{ files: RemoteRecord[] }>("GET", `${this.path}/deleted`)).files;
+	}
+
+	// Sharing
+
+	async shares(): Promise<ShareInfo[]> {
+		return (await this.client.call<{ shares: ShareInfo[] }>("GET", `${this.path}/shares`)).shares;
+	}
+
+	share(fileId: string): Promise<ShareInfo> {
+		return this.client.call("GET", `${this.path}/shares/${fileId}`);
+	}
+
+	/** Starts sharing a note. Returns the share it has if it is shared already. */
+	createShare(fileId: string, link: string): Promise<ShareInfo> {
+		return this.client.call("POST", `${this.path}/shares`, { file: fileId, link });
+	}
+
+	async uploadShareAsset(fileId: string, name: string, data: Bytes): Promise<void> {
+		await this.client.request("PUT", `${this.path}/shares/${fileId}/assets/${name}`, data);
+	}
+
+	publishShare(fileId: string, page: SharePage): Promise<ShareInfo> {
+		return this.client.call("PUT", `${this.path}/shares/${fileId}`, page);
+	}
+
+	async deleteShare(fileId: string): Promise<void> {
+		await this.client.request("DELETE", `${this.path}/shares/${fileId}`);
 	}
 }

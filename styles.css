@@ -266,3 +266,17 @@
 .dockersync-notice-button {
 	margin-top: var(--size-4-2);
 }
+
+/* Where a note is rendered for sharing: on the page so it can be measured, out of sight. */
+.dockersync-render {
+	position: fixed;
+	left: -10000px;
+	top: 0;
+	width: 800px;
+	pointer-events: none;
+	opacity: 0;
+}
+
+.dockersync-shares-modal {
+	width: min(760px, 92vw);
+}

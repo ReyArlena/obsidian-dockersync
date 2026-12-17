@@ -32,3 +32,6 @@ All notable changes to Docker Sync are documented here. The format follows
 - Sync of Obsidian's own settings, chosen per device in four parts: options
   and hotkeys, themes and snippets, community plugins, and their settings.
   A reload is offered when settings arrive from another device.
+- Sharing: a note can be published as a web page for anyone with the link.
+  The page follows the note when it changes, links between shared notes
+  work, and the link is kept in a property of the note.
