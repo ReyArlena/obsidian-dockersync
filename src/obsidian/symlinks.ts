@@ -38,8 +38,13 @@ export class SymlinkIndex {
 		return this.fs !== null;
 	}
 
+	/** How many links there are among the notes. The settings folder is not counted. */
 	get counts(): { folders: number; files: number } {
-		return { folders: this.folders.length, files: this.files.size };
+		const config = `${this.app.vault.configDir}/`;
+		return {
+			folders: this.folders.filter((folder) => !folder.startsWith(config)).length,
+			files: [...this.files].filter((file) => !file.startsWith(config)).length,
+		};
 	}
 
 	/** Whether a path is skipped because it is, or lies in, a link that is not synced. */
@@ -62,10 +67,26 @@ export class SymlinkIndex {
 		return this.folders.some((folder) => path.startsWith(folder));
 	}
 
+	/**
+	 * Finds out whether one path is a link, and remembers it if so. For the
+	 * settings folder, which `refresh` does not see.
+	 */
+	async probe(path: string, kind: "folder" | "file"): Promise<boolean> {
+		if (!this.fs) return false;
+		if (this.inLinkedFolder(path) || this.files.has(path)) return true;
+		if (!(await this.isLink(path))) return false;
+		if (kind === "folder") this.folders.push(`${path}/`);
+		else this.files.add(path);
+		return true;
+	}
+
 	/** Looks at every folder and file of the vault. */
 	async refresh(): Promise<void> {
 		if (!this.fs) return;
-		const folders: string[] = [];
+		// What was found in the settings folder stays: Obsidian does not list that folder.
+		const config = `${this.app.vault.configDir}/`;
+		const folders: string[] = this.folders.filter((folder) => folder.startsWith(config));
+		const kept = [...this.files].filter((file) => file.startsWith(config));
 		// Parents before children, so nothing below a linked folder is looked at.
 		const all = this.app.vault.getAllFolders(false).sort((a, b) => a.path.length - b.path.length);
 		for (const folder of all) {
@@ -75,7 +96,7 @@ export class SymlinkIndex {
 		}
 		this.folders = folders;
 
-		const files = new Set<string>();
+		const files = new Set<string>(kept);
 		const paths = this.app.vault
 			.getFiles()
 			.map((file) => file.path)

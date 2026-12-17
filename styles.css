@@ -262,3 +262,7 @@
 		padding: 0 0 var(--size-4-2);
 	}
 }
+
+.dockersync-notice-button {
+	margin-top: var(--size-4-2);
+}

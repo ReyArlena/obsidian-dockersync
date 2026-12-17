@@ -14,6 +14,7 @@ export class Device {
 	isExcluded: ((path: string) => boolean) | undefined;
 	maxFileSize: number | undefined;
 	readonly stashed: Record<string, string> = {};
+	mayWrite: ((path: string) => boolean) | undefined;
 
 	constructor(
 		readonly name: string,
@@ -34,6 +35,8 @@ export class Device {
 			deviceName: this.name,
 			isExcluded: (path) => this.isExcluded?.(path) ?? false,
 			maxFileSize: () => this.maxFileSize,
+			mayWrite: (path) => Promise.resolve(this.mayWrite?.(path) ?? true),
+			replaceOnConflict: (path) => path.startsWith(".obsidian/"),
 			stash: (path, data) => {
 				this.stashed[path] = new TextDecoder().decode(data);
 				return Promise.resolve();

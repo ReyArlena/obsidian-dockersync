@@ -45,6 +45,8 @@ export interface ManagerOptions {
 	/** Largest file in bytes that is uploaded, asked before every sync. */
 	maxFileSize?: () => number | undefined;
 	stash?: EngineOptions["stash"];
+	mayWrite?: EngineOptions["mayWrite"];
+	replaceOnConflict?: EngineOptions["replaceOnConflict"];
 	/** Called before each sync, for example to save what is open in an editor. */
 	beforeSync?: () => Promise<void>;
 	onStatus?: (status: Status) => void;
@@ -128,6 +130,8 @@ export class SyncManager {
 			isExcluded: options.isExcluded,
 			maxFileSize: options.maxFileSize,
 			stash: options.stash,
+			mayWrite: options.mayWrite,
+			replaceOnConflict: options.replaceOnConflict,
 			now: options.now,
 			log: options.log,
 			onProgress: (progress) => state.manager?.update({ progress }),

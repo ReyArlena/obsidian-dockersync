@@ -1,5 +1,6 @@
 import { Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
 
+import { ConfigChoice, CONFIG_PREFIX, configSynced } from "./app/config-files";
 import { SyncLog } from "./app/log";
 import { Status, SyncManager } from "./app/manager";
 import { SyncReport } from "./core/engine";
@@ -35,12 +36,25 @@ function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** How often the settings folder is looked through for changes made on this device. */
+const CONFIG_WATCH_EVERY = 30_000;
+
 export default class DockerSyncPlugin extends Plugin {
 	settings: Settings = { ...DEFAULT_SETTINGS };
 	device!: DeviceStore;
 	readonly log = new SyncLog();
-	readonly fs = new ObsidianFs(this.app);
 	readonly symlinks = new SymlinkIndex(this.app);
+	readonly fs = new ObsidianFs(this.app, {
+		choice: () => this.configChoice,
+		ownPluginId: this.manifest.id,
+		skipLink: async (path) => {
+			// A link is one whether it is to a file or to a folder. Which toggle
+			// applies is decided by what it is seen as afterwards.
+			const stat = await this.app.vault.adapter.stat(path);
+			await this.symlinks.probe(path, stat?.type === "folder" ? "folder" : "file");
+			return this.symlinks.skipped(path);
+		},
+	});
 
 	manager: SyncManager | null = null;
 	client: ServerClient | null = null;
@@ -62,6 +76,7 @@ export default class DockerSyncPlugin extends Plugin {
 	private lastWake = 0;
 	private chain: Promise<void> = Promise.resolve();
 	private modals = new Set<Modal>();
+	private reloadNotice: Notice | null = null;
 	/** Notes the plugin is saving itself right before a sync. */
 	private saving = new Set<string>();
 
@@ -128,6 +143,7 @@ export default class DockerSyncPlugin extends Plugin {
 				if (info.file) this.manager?.noteChange(info.file.path);
 			}),
 		);
+		this.registerInterval(window.setInterval(() => void this.watchConfig(), CONFIG_WATCH_EVERY));
 		this.registerDomEvent(window, "online", () => this.wake(true));
 		this.registerDomEvent(window, "focus", () => this.wake(false));
 		this.registerDomEvent(activeDocument, "visibilitychange", () => {
@@ -141,6 +157,8 @@ export default class DockerSyncPlugin extends Plugin {
 	onunload(): void {
 		// A dialog left open would go on working with a plugin that is gone.
 		for (const modal of [...this.modals]) modal.close();
+		this.reloadNotice?.hide();
+		this.reloadNotice = null;
 		this.manager?.stop();
 		this.manager = null;
 		this.store?.close();
@@ -164,13 +182,34 @@ export default class DockerSyncPlugin extends Plugin {
 		this.symlinks.syncFiles = this.settings.syncSymlinkedFiles;
 	}
 
+	/** The parts of Obsidian's settings folder that this device syncs. */
+	get configChoice(): ConfigChoice {
+		return {
+			core: this.settings.syncCoreSettings,
+			appearance: this.settings.syncAppearance,
+			plugins: this.settings.syncPlugins,
+			"plugin-settings": this.settings.syncPluginSettings,
+		};
+	}
+
 	isExcluded = (path: string): boolean => {
+		if (path.startsWith(CONFIG_PREFIX)) {
+			return !configSynced(path, this.configChoice, this.manifest.id) || this.symlinks.skipped(this.fs.local(path));
+		}
 		return this.fixedExcludes(path) || this.userExcludes(path) || this.symlinks.skipped(path);
+	};
+
+	/** Looks whether a path leads through a link, right before something is written there. */
+	private mayWrite = async (path: string): Promise<boolean> => {
+		const local = this.fs.local(path);
+		await this.symlinks.check(local);
+		return !this.symlinks.skipped(local);
 	};
 
 	/** After the exclude list or the symlink switches changed. */
 	async excludesChanged(): Promise<void> {
 		this.applyExcludes();
+		this.fs.rescanConfig();
 		await this.saveSettings();
 		if (!this.manager) return;
 		// Files that are synced again may have changed on the server meanwhile.
@@ -232,6 +271,8 @@ export default class DockerSyncPlugin extends Plugin {
 					timers: window,
 					isExcluded: this.isExcluded,
 					maxFileSize: () => this.maxFileBytes,
+					mayWrite: this.mayWrite,
+					replaceOnConflict: (path) => path.startsWith(CONFIG_PREFIX),
 					stash: (path, data) => this.stash(path, data),
 					beforeSync: () => this.saveOpenNotes(),
 					onStatus: () => this.statusChanged(),
@@ -417,6 +458,8 @@ export default class DockerSyncPlugin extends Plugin {
 	private wake(now: boolean): void {
 		if (!now && Date.now() - this.lastWake < 20_000) return;
 		this.lastWake = Date.now();
+		// Settings may have been changed while the app was in the background.
+		this.fs.rescanConfig();
 		this.manager?.wake();
 	}
 
@@ -430,10 +473,40 @@ export default class DockerSyncPlugin extends Plugin {
 		} else if (report.conflicts.length > 1) {
 			new Notice(`${report.conflicts.length} files were changed on two devices. Both versions were kept.`, 10_000);
 		}
+		const settings = report.changed.filter((path) => path.startsWith(CONFIG_PREFIX));
+		if (settings.length > 0) {
+			this.log.add(`settings changed on another device: ${settings.map((path) => path.slice(CONFIG_PREFIX.length)).join(", ")}`);
+			this.askForReload();
+		}
+		if (report.replaced.length > 0) {
+			const names = report.replaced.map((path) => path.slice(path.lastIndexOf("/") + 1)).join(", ");
+			new Notice(`Settings changed on two devices. The other device's were taken for: ${names}. This device's are kept in the stash for a week.`, 15_000);
+		}
 		if (report.heldDeletes > 0 && !this.massDeleteOpen) {
 			this.massDeleteOpen = true;
 			this.show(new MassDeleteModal(this.app, this, report.heldDeletes, () => (this.massDeleteOpen = false)));
 		}
+	}
+
+	/** Notices settings changed on this device, which Obsidian has no event for. */
+	private async watchConfig(): Promise<void> {
+		if (!this.manager || this.settings.paused || activeDocument.visibilityState !== "visible") return;
+		if (await this.fs.configChanged()) this.manager.wake();
+	}
+
+	/** Most settings only take effect when Obsidian starts, so the person is asked, once. */
+	private askForReload(): void {
+		if (this.reloadNotice) return;
+		const fragment = createFragment((el) => {
+			el.createDiv({ text: "Settings changed on another device. Reload Obsidian to apply them." });
+			const button = el.createEl("button", { text: "Reload now", cls: "mod-cta dockersync-notice-button" });
+			button.addEventListener("click", () => {
+				// Not part of the public API, so it may be missing.
+				const commands = (this.app as unknown as { commands?: { executeCommandById(id: string): boolean } }).commands;
+				commands?.executeCommandById("app:reload");
+			});
+		});
+		this.reloadNotice = new Notice(fragment, 0);
 	}
 
 	// Vault events

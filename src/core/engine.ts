@@ -37,7 +37,20 @@ export interface EngineOptions {
 	isExcluded?: (path: string) => boolean;
 	/** Largest encrypted file in bytes that is uploaded, asked for every upload. */
 	maxFileSize?: () => number | undefined;
-	/** Keeps a copy of a file that is about to be replaced by a merge, in case the merge is wrong. */
+	/**
+	 * Asked right before a file from the server is written to a path that
+	 * holds no synced file yet. False leaves the file out, like an excluded
+	 * one. For what can only be found out by looking, such as a path that
+	 * leads through a symbolic link.
+	 */
+	mayWrite?: (path: string) => Promise<boolean>;
+	/**
+	 * Files for which a conflict does not leave a second file next to the
+	 * first: the server's version replaces this device's, which goes to the
+	 * stash. For settings files, where a stray copy would confuse the app.
+	 */
+	replaceOnConflict?: (path: string) => boolean;
+	/** Keeps a copy of a file that is about to be replaced, in case that was wrong. */
 	stash?: (path: string, data: Bytes) => Promise<void>;
 	now?: () => number;
 	log?: (message: string) => void;
@@ -62,6 +75,10 @@ export interface SyncReport {
 	pushed: number;
 	/** Conflicts settled by keeping both versions. */
 	conflicts: ConflictNote[];
+	/** Files where the server's version replaced this device's, which went to the stash. */
+	replaced: string[];
+	/** Paths on this device that changes from the server wrote to or removed. */
+	changed: string[];
 	errors: string[];
 	/** Deletions that were not pushed because there were unusually many. */
 	heldDeletes: number;
@@ -251,7 +268,7 @@ export class SyncEngine {
 	}
 
 	private async run(options: SyncOptions): Promise<SyncReport> {
-		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], errors: [], heldDeletes: 0 };
+		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], replaced: [], changed: [], errors: [], heldDeletes: 0 };
 		for (let round = 1; round <= MAX_ROUNDS; round++) {
 			this.options.onProgress?.({ phase: "scanning", done: 0, total: 0 });
 			let scan = await this.scan();
@@ -415,6 +432,12 @@ export class SyncEngine {
 
 	/** Saves this device's version of a file next to it and notes the conflict. */
 	private async keepCopy(path: string, mine: Bytes, scan: Scan, report: SyncReport): Promise<void> {
+		if (this.options.replaceOnConflict?.(path)) {
+			await this.options.stash?.(path, mine);
+			report.replaced.push(path);
+			this.log(`conflict in ${path}: the server's version was taken, this device's is in the stash`);
+			return;
+		}
 		const copy = await this.freePath(path);
 		await this.fs.write(copy, mine);
 		scan.untracked.add(copy);
@@ -470,7 +493,9 @@ export class SyncEngine {
 
 		if (!entry) {
 			if (record.deleted || this.excluded(meta.path)) return false;
+			if (this.options.mayWrite && !(await this.options.mayWrite(meta.path))) return false;
 			await this.install(record, meta, scan, report);
+			report.changed.push(meta.path);
 			return true;
 		}
 		if (this.excluded(entry.at ?? entry.path)) return false;
@@ -485,6 +510,7 @@ export class SyncEngine {
 			} else if (!edited) {
 				await this.fs.remove(here);
 				await this.dropEntry(entry);
+				report.changed.push(here);
 			} else {
 				// Edited here after the version that was deleted elsewhere: the
 				// edit wins. With no tag the file counts as changed and is pushed.
@@ -501,6 +527,7 @@ export class SyncEngine {
 
 		if (status.kind === "missing") {
 			// Deleted here, changed elsewhere: the change wins and the file comes back.
+			if (this.options.mayWrite && !(await this.options.mayWrite(target))) return false;
 			await this.vacate(target, scan);
 			await this.fs.write(target, await this.fetch(record), meta.mtime);
 		} else {
@@ -517,6 +544,7 @@ export class SyncEngine {
 
 		const stat = await this.fs.stat(target);
 		if (!stat) throw new Error(`${target} disappeared while it was being synced`);
+		if (pathChanged || contentChanged || status.kind === "missing") report.changed.push(target);
 		await this.setEntry({
 			id: record.id,
 			path: meta.path,

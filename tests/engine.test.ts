@@ -472,4 +472,47 @@ describe("safety", () => {
 		expect(b.engine.conflicts).toEqual([]);
 		expect(a.copies()).toEqual([]);
 	});
+
+	test("a settings file changed on two devices leaves no second file behind", async () => {
+		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', "note.md": "one\n" });
+		a.fs.put(".obsidian/app.json", '{"a":2}');
+		b.fs.put(".obsidian/app.json", '{"a":3}');
+		await a.syncClean();
+		const report = await b.syncClean();
+		expect(report).toMatchObject({ replaced: [".obsidian/app.json"], conflicts: [], changed: [".obsidian/app.json"] });
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":2}', "note.md": "one\n" });
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		// This device's version is not lost.
+		expect(b.stashed).toEqual({ ".obsidian/app.json": '{"a":3}' });
+		expect(b.engine.conflicts).toEqual([]);
+
+		// The same when a device joins with settings of its own.
+		const c = await world.device("Tablet");
+		c.fs.put(".obsidian/app.json", '{"a":9}');
+		await world.settle();
+		expect(c.fs.snapshot()).toEqual(a.fs.snapshot());
+		expect(c.stashed).toEqual({ ".obsidian/app.json": '{"a":9}' });
+	});
+
+	test("the report names what changed on this device", async () => {
+		const { a, b } = await pair({ "a.md": "one\n", "b.md": "two\n", "c.md": "three\n" });
+		a.fs.put("a.md", "edited\n");
+		a.fs.delete("b.md");
+		a.fs.move("c.md", "renamed.md");
+		a.fs.put("new.md", "new\n");
+		expect((await a.syncClean()).changed).toEqual([]);
+		expect((await b.syncClean()).changed.sort()).toEqual(["a.md", "b.md", "new.md", "renamed.md"]);
+	});
+
+	test("a path that may not be written is left alone", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		b.mayWrite = (path) => !path.startsWith("Linked/");
+		a.fs.put("Linked/inside.md", "would go through a link on the phone\n");
+		a.fs.put("normal.md", "fine\n");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "one\n", "normal.md": "fine\n" });
+		// And nothing is deleted elsewhere because of it.
+		expect(a.fs.text("Linked/inside.md")).toBe("would go through a link on the phone\n");
+	});
 });

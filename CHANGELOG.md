@@ -29,3 +29,6 @@ All notable changes to Docker Sync are documented here. The format follows
   server keeps history.
 - A page to review a conflict: what differs, and keep this device's version,
   the other one, or both.
+- Sync of Obsidian's own settings, chosen per device in four parts: options
+  and hotkeys, themes and snippets, community plugins, and their settings.
+  A reload is offered when settings arrive from another device.

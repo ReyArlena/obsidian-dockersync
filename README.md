@@ -38,6 +38,20 @@ server cannot recover it for you.
 
 The state of sync is in the status bar, and behind the cloud icon in the ribbon on phones.
 
+## Obsidian's settings
+
+Off by default. In the plugin's settings you choose, for each device, which parts of Obsidian's own
+settings folder are synced: options and hotkeys, themes and snippets, community plugins, and the
+settings of community plugins. A phone can leave out what only the desktop needs.
+
+- Most settings take effect after a reload. When settings arrive from another device you are asked.
+- The layout of windows and panes is never synced, and neither are this plugin's own settings.
+- When two devices changed the same settings file, the one already on the server is taken and this
+  device's is kept in the stash folder of the plugin for a week.
+- A plugin that arrives this way runs with the same rights as one you install by hand. The server
+  cannot change it, because it has no key.
+- A plugin folder that is a symbolic link is left out unless you switch on syncing of linked folders.
+
 ## History
 
 The server keeps older versions of your files and files you deleted, for 30 days unless you change it

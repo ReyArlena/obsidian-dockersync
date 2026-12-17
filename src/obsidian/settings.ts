@@ -16,6 +16,11 @@ export interface Settings {
 	maxFileMb: number;
 	paused: boolean;
 	debugLog: boolean;
+	/** Which parts of Obsidian's own settings folder are synced on this device. */
+	syncCoreSettings: boolean;
+	syncAppearance: boolean;
+	syncPlugins: boolean;
+	syncPluginSettings: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -31,6 +36,10 @@ export const DEFAULT_SETTINGS: Settings = {
 	maxFileMb: 200,
 	paused: false,
 	debugLog: false,
+	syncCoreSettings: false,
+	syncAppearance: false,
+	syncPlugins: false,
+	syncPluginSettings: false,
 };
 
 /** Never synced, whatever the exclude list says. */

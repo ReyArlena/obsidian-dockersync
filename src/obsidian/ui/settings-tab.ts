@@ -74,6 +74,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			...this.connection(),
 			{ type: "group", heading: "Syncing", items: this.syncing() },
 			{ type: "group", heading: "Not synced", items: this.notSynced() },
+			{ type: "group", heading: "Obsidian settings", items: this.obsidianSettings() },
 			{ type: "group", heading: "History", items: this.history() },
 			{ type: "group", heading: "Devices", items: this.deviceRows() },
 			{ type: "group", heading: "Passphrase", items: this.passphrase() },
@@ -243,6 +244,42 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			},
 		);
 		return items;
+	}
+
+	private obsidianSettings(): SettingDefinition[] {
+		const { plugin } = this;
+		const toggle = (
+			key: "syncCoreSettings" | "syncAppearance" | "syncPlugins" | "syncPluginSettings",
+			name: string,
+			desc: string,
+		): SettingDefinition => ({
+			name,
+			desc,
+			aliases: ["config", "settings sync"],
+			render: (setting) => {
+				setting.addToggle((control) =>
+					control.setValue(plugin.settings[key]).onChange(async (value) => {
+						plugin.settings[key] = value;
+						await plugin.excludesChanged();
+					}),
+				);
+			},
+		});
+		return [
+			{
+				name: "Sync the settings of Obsidian",
+				desc: "Chosen for each device, so a phone does not have to take what the desktop uses. Where two devices differ, the settings already on the server win and this device's are kept in the stash for a week. Most settings take effect after a reload, which you are asked for. The layout of windows and panes is never synced.",
+				searchable: false,
+			},
+			toggle("syncCoreSettings", "Options and hotkeys", "Editor, files and links, appearance options, hotkeys, and the settings of core plugins."),
+			toggle("syncAppearance", "Themes and snippets", "Installed themes and CSS snippets."),
+			toggle(
+				"syncPlugins",
+				"Community plugins",
+				"Which community plugins are installed and enabled, and the plugins themselves. A plugin arriving this way runs with the same rights as one you install by hand.",
+			),
+			toggle("syncPluginSettings", "Settings of community plugins", "The settings each community plugin keeps. Docker Sync's own are never synced."),
+		];
 	}
 
 	private history(): SettingDefinition[] {
