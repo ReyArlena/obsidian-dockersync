@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build output. main.js is attached to GitHub releases, not committed.
+main.js
+*.map
+
+# Settings Obsidian writes when the plugin runs from this folder
+data.json
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+*.swp
+.DS_Store
+
+# Test and tool output
+coverage/
+*.tsbuildinfo
+.eslintcache
