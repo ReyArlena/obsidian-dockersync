@@ -1,0 +1,367 @@
+import { App, Notice, PluginSettingTab, Setting, SettingDefinition, SettingDefinitionItem } from "obsidian";
+
+import type DockerSyncPlugin from "../../main";
+import { DeviceInfo } from "../../transport/client";
+import { FIXED_EXCLUDES } from "../settings";
+import { confirm } from "./confirm";
+import { LogModal } from "./log-modal";
+import { PassphraseModal } from "./passphrase-modal";
+import { ago, bytes, count, summarise } from "./text";
+
+const INTERVALS = [1, 2, 5, 10, 15, 30, 60];
+
+function describe(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+export class DockerSyncSettingTab extends PluginSettingTab {
+	private excludeTimer: number | null = null;
+	private devices: { list: Pick<DeviceInfo, "id" | "name" | "last_seen_at">[]; current: number } | null = null;
+	private devicesProblem: string | null = null;
+	private devicesLoadedAt = 0;
+	private shape: string;
+
+	constructor(
+		app: App,
+		private readonly plugin: DockerSyncPlugin,
+	) {
+		super(app, plugin);
+		this.shape = this.currentShape();
+		// Obsidian keeps the definitions it was given. They are handed over
+		// again when what the page consists of changes: after setting up or
+		// disconnecting, and when sync starts or stops.
+		plugin.register(
+			plugin.watchStatus(() => {
+				const shape = this.currentShape();
+				if (shape === this.shape) return;
+				this.shape = shape;
+				if (!plugin.client) this.devices = null;
+				this.update();
+			}),
+		);
+	}
+
+	private currentShape(): string {
+		const { plugin } = this;
+		return `${plugin.configured}|${plugin.client !== null}|${plugin.symlinks.available}`;
+	}
+
+	hide(): void {
+		this.flushExcludes();
+		super.hide();
+	}
+
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const { plugin } = this;
+		if (!plugin.configured) {
+			return [
+				{
+					name: "This device is not set up",
+					desc: "Connect it to your server to start syncing this vault.",
+					render: (setting) => {
+						setting.addButton((button) =>
+							button
+								.setButtonText("Set up")
+								.setCta()
+								.onClick(() => plugin.openSetup()),
+						);
+					},
+				},
+			];
+		}
+		return [
+			...this.connection(),
+			{ type: "group", heading: "Syncing", items: this.syncing() },
+			{ type: "group", heading: "Not synced", items: this.notSynced() },
+			{ type: "group", heading: "Devices", items: this.deviceRows() },
+			{ type: "group", heading: "Passphrase", items: this.passphrase() },
+			{ type: "group", heading: "Troubleshooting", items: this.troubleshooting() },
+		];
+	}
+
+	private connection(): SettingDefinition[] {
+		const { plugin } = this;
+		return [
+			{
+				name: "Status",
+				searchable: false,
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText("Details").onClick(() => plugin.openStatus()));
+					const show = (): void => void setting.setDesc(summarise(plugin).long);
+					show();
+					return plugin.watchStatus(show);
+				},
+			},
+			{ name: "Server", desc: `${plugin.settings.serverUrl}, signed in as ${plugin.settings.user}` },
+			{ name: "Vault", desc: plugin.settings.vaultLabel },
+			{
+				name: "This device",
+				desc: `Signed in as "${plugin.device.deviceName}". Disconnecting signs it out and stops syncing. Your notes stay on this device and on the server.`,
+				aliases: ["disconnect", "sign out"],
+				render: (setting) => {
+					setting.addButton((button) =>
+						button
+							.setButtonText("Disconnect")
+							.setDestructive()
+							.onClick(async () => {
+								const yes = await confirm(this.app, {
+									title: "Disconnect this device?",
+									text: "It stops syncing and is signed out. Your notes stay here and on the server. To sync again you need your account key and the passphrase of the vault.",
+									yes: "Disconnect",
+									warning: true,
+								});
+								if (yes) await plugin.disconnect();
+							}),
+					);
+				},
+			},
+		];
+	}
+
+	private syncing(): SettingDefinition[] {
+		const { plugin } = this;
+		return [
+			{
+				name: "Pause syncing",
+				desc: "Nothing is sent or received on this device while this is on.",
+				render: (setting) => {
+					setting.addToggle((toggle) => toggle.setValue(plugin.settings.paused).onChange((value) => plugin.setPaused(value)));
+				},
+			},
+			{
+				name: "Live updates",
+				desc: "Keeps a connection to the server open, so changes from your other devices arrive within a second. Without it they arrive at the next sync.",
+				render: (setting) => {
+					setting.addToggle((toggle) =>
+						toggle.setValue(plugin.settings.liveUpdates).onChange(async (value) => {
+							plugin.settings.liveUpdates = value;
+							await plugin.saveSettings();
+							await plugin.startSync();
+						}),
+					);
+				},
+			},
+			{
+				name: "Sync at least every",
+				desc: "Changes on this device are sent a moment after you make them. This is how often the server is asked when nothing else happens.",
+				aliases: ["interval"],
+				render: (setting) => {
+					setting.addDropdown((dropdown) => {
+						for (const minutes of INTERVALS) dropdown.addOption(String(minutes), minutes === 1 ? "1 minute" : `${minutes} minutes`);
+						dropdown.setValue(String(plugin.settings.syncInterval)).onChange(async (value) => {
+							plugin.settings.syncInterval = Number(value);
+							await plugin.saveSettings();
+							await plugin.startSync();
+						});
+					});
+				},
+			},
+			{
+				name: "Largest file to sync",
+				desc: "In MiB. Larger files stay on this device.",
+				aliases: ["size", "limit"],
+				render: (setting) => {
+					if (plugin.account) {
+						setting.setDesc(`In MiB. Larger files stay on this device. The server accepts files up to ${bytes(plugin.account.max_file_bytes)}.`);
+					}
+					setting.addText((text) => {
+						text.inputEl.type = "number";
+						text.inputEl.min = "1";
+						text.setValue(String(plugin.settings.maxFileMb)).onChange(async (value) => {
+							const size = Math.round(Number(value));
+							if (!Number.isFinite(size) || size < 1) return;
+							plugin.settings.maxFileMb = size;
+							await plugin.saveSettings();
+							plugin.manager?.wake();
+						});
+					});
+				},
+			},
+		];
+	}
+
+	private notSynced(): SettingDefinition[] {
+		const { plugin } = this;
+		const items: SettingDefinition[] = [
+			{
+				name: "Exclude list",
+				desc: `One per line: a folder (Archive/Videos/), a file (Notes/scratch.md) or a pattern with * (*.tmp). This list is for this device only. Excluding something does not delete it anywhere. Always skipped: ${FIXED_EXCLUDES.join(", ")}`,
+				aliases: ["ignore", "skip"],
+				render: (setting) => {
+					setting.settingEl.addClass("dockersync-wide-setting");
+					setting.addTextArea((area) => {
+						area.inputEl.rows = 6;
+						area.inputEl.addClass("dockersync-excludes");
+						area.setPlaceholder("Archive/videos/\n*.tmp");
+						area.setValue(plugin.settings.excludes).onChange((value) => {
+							plugin.settings.excludes = value;
+							if (this.excludeTimer !== null) window.clearTimeout(this.excludeTimer);
+							this.excludeTimer = window.setTimeout(() => this.flushExcludes(), 1500);
+						});
+					});
+				},
+			},
+		];
+		if (!plugin.symlinks.available) return items;
+
+		const about =
+			"Folders that are symbolic links are skipped unless this is on. A linked folder can point at something large outside the vault, and changes from other devices would be written through the link. Other devices receive real copies, not links.";
+		items.push(
+			{
+				name: "Sync symlinked folders",
+				desc: about,
+				aliases: ["symlink", "symbolic link"],
+				render: (setting) => {
+					const found = plugin.symlinks.counts;
+					const here =
+						found.folders + found.files === 0
+							? "This vault has none at the moment."
+							: `This vault has ${count(found.folders, "linked folder", "linked folders")} and ${count(found.files, "linked file", "linked files")}.`;
+					setting.setDesc(`${about} ${here}`);
+					setting.addToggle((toggle) =>
+						toggle.setValue(plugin.settings.syncSymlinkedFolders).onChange(async (value) => {
+							plugin.settings.syncSymlinkedFolders = value;
+							await plugin.excludesChanged();
+						}),
+					);
+				},
+			},
+			{
+				name: "Sync symlinked files",
+				desc: "Single files that are symbolic links are skipped unless this is on.",
+				aliases: ["symlink", "symbolic link"],
+				render: (setting) => {
+					setting.addToggle((toggle) =>
+						toggle.setValue(plugin.settings.syncSymlinkedFiles).onChange(async (value) => {
+							plugin.settings.syncSymlinkedFiles = value;
+							await plugin.excludesChanged();
+						}),
+					);
+				},
+			},
+		);
+		return items;
+	}
+
+	private flushExcludes(): void {
+		if (this.excludeTimer === null) return;
+		window.clearTimeout(this.excludeTimer);
+		this.excludeTimer = null;
+		void this.plugin.excludesChanged();
+	}
+
+	/** Asks the server for the devices, unless that was done a moment ago. */
+	private loadDevices(force = false): void {
+		const client = this.plugin.client;
+		if (!client || (!force && Date.now() - this.devicesLoadedAt < 10_000)) return;
+		this.devicesLoadedAt = Date.now();
+		const before = JSON.stringify([this.devices, this.devicesProblem]);
+		const finish = (): void => {
+			// Handing the definitions over again draws the page again, so only when something changed.
+			if (JSON.stringify([this.devices, this.devicesProblem]) !== before) this.update();
+		};
+		void client.devices().then(
+			(answer) => {
+				const list = answer.devices.filter((device) => !device.revoked).map(({ id, name, last_seen_at }) => ({ id, name, last_seen_at }));
+				// "Last seen" moves all the time. To the minute is enough here.
+				for (const device of list) if (device.last_seen_at) device.last_seen_at -= device.last_seen_at % 60_000;
+				this.devices = { list, current: answer.current };
+				this.devicesProblem = null;
+				finish();
+			},
+			(error: unknown) => {
+				this.devicesProblem = describe(error);
+				finish();
+			},
+		);
+	}
+
+	private deviceRows(): SettingDefinition[] {
+		const client = this.plugin.client;
+		if (!client) return [{ name: "Not available", desc: "The devices are shown when sync is running.", searchable: false }];
+		const devices = this.devices;
+		const rows: SettingDefinition[] = [
+			{
+				name: "Signed-in devices",
+				searchable: false,
+				render: (setting) => {
+					// Each time the page is shown, see whether the list is still right.
+					this.loadDevices();
+					if (this.devicesProblem) setting.setDesc(`The devices could not be loaded: ${this.devicesProblem}`);
+					else if (!this.devices) setting.setDesc("Loading.");
+					else setting.setDesc("Every device that syncs with this account. Signing one out stops it from syncing until it is set up again.");
+				},
+			},
+		];
+		if (!devices) return rows;
+
+		for (const device of devices.list) {
+			const mine = device.id === devices.current;
+			rows.push({
+				name: mine ? `${device.name} (this device)` : device.name,
+				desc: `Last seen ${ago(device.last_seen_at)}`,
+				searchable: false,
+				render: (setting: Setting) => {
+					if (mine) return;
+					setting.addButton((button) =>
+						button.setButtonText("Sign out").onClick(async () => {
+							const yes = await confirm(this.app, {
+								title: `Sign out "${device.name}"?`,
+								text: "It stops syncing until it is set up again with the account key. The notes that are on it stay on it.",
+								yes: "Sign out",
+								warning: true,
+							});
+							if (!yes) return;
+							try {
+								await client.signOutDevice(device.id);
+							} catch (error) {
+								new Notice(`Could not sign the device out: ${describe(error)}`);
+							}
+							this.loadDevices(true);
+						}),
+					);
+				},
+			});
+		}
+		return rows;
+	}
+
+	private passphrase(): SettingDefinition[] {
+		return [
+			{
+				name: "New passphrase",
+				desc: "The passphrase is only needed to set up another device. If you lost it, or someone may have seen it, replace it here. It cannot be shown again, because it is not stored anywhere.",
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText("New passphrase").onClick(() => this.plugin.show(new PassphraseModal(this.app, this.plugin))));
+				},
+			},
+		];
+	}
+
+	private troubleshooting(): SettingDefinition[] {
+		const { plugin } = this;
+		return [
+			{
+				name: "Sync log",
+				desc: "What the plugin did since Obsidian was started. Kept in memory only.",
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText("Show log").onClick(() => plugin.show(new LogModal(this.app, plugin.log))));
+				},
+			},
+			{
+				name: "Detailed log",
+				desc: "Adds more detail to the log, for finding a problem.",
+				aliases: ["debug"],
+				render: (setting) => {
+					setting.addToggle((toggle) =>
+						toggle.setValue(plugin.settings.debugLog).onChange(async (value) => {
+							plugin.settings.debugLog = value;
+							await plugin.saveSettings();
+						}),
+					);
+				},
+			},
+			{ name: "Version", desc: `Plugin ${plugin.manifest.version}`, searchable: false },
+		];
+	}
+}

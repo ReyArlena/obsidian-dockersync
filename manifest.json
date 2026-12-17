@@ -1,11 +1,11 @@
 {
-  "id": "dockersync",
-  "name": "Docker Sync",
-  "version": "0.1.0",
-  "minAppVersion": "1.11.4",
-  "description": "Sync your vault with a server you host yourself. End-to-end encrypted, with live updates between devices.",
-  "author": "ReyArlena",
-  "authorUrl": "https://github.com/ReyArlena",
-  "fundingUrl": "https://ko-fi.com/reyarlena",
-  "isDesktopOnly": false
+	"id": "dockersync",
+	"name": "Docker Sync",
+	"version": "0.1.0",
+	"minAppVersion": "1.13.0",
+	"description": "Sync your vault with a server you host yourself. End-to-end encrypted, with live updates between devices.",
+	"author": "ReyArlena",
+	"authorUrl": "https://github.com/ReyArlena",
+	"fundingUrl": "https://ko-fi.com/reyarlena",
+	"isDesktopOnly": false
 }

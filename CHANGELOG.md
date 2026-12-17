@@ -15,3 +15,12 @@ All notable changes to Docker Sync are documented here. The format follows
 - Exclude list patterns and a guard that holds back unusually large deletions.
 - Client for the server's API and for its live connection, which reconnects
   by itself.
+- Setup on a device: sign in with an account key, create or join a vault, and
+  a preview of the first sync before anything is changed.
+- Sync status in the status bar and the ribbon, with a status page.
+- Syncing as you type, with changes from other devices arriving in the open
+  note.
+- Settings: pause, live updates, sync interval, largest file, exclude list,
+  symlinked folders and files (off by default), devices with sign out, a new
+  passphrase, and a sync log.
+- A copy of a note is stashed for a week before a merge replaces it.

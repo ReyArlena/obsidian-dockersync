@@ -157,6 +157,16 @@ export class SyncEngine {
 		return this.seq;
 	}
 
+	/**
+	 * Makes the next sync look at every file on the server again. Needed when
+	 * the set of synced files grew, because changes to files that were left
+	 * out have been passed over.
+	 */
+	async pullEverythingAgain(): Promise<void> {
+		this.seq = 0;
+		await this.store.setSeq(0);
+	}
+
 	/** Every synced file this device knows. */
 	allEntries(): Entry[] {
 		return [...this.entries.values()];
@@ -726,7 +736,7 @@ export class SyncEngine {
 					await accept(current.version);
 					return false;
 				}
-				await this.applyRemote(current, scan, report);
+				if (await this.applyRemote(current, scan, report)) report.pulled++;
 				return true;
 			}
 
@@ -734,7 +744,7 @@ export class SyncEngine {
 				const other = this.entries.get(result.other.id);
 				if (!other || other.version < result.other.version) {
 					// A file this device has not pulled yet has the path.
-					await this.applyRemote(result.other, scan, report);
+					if (await this.applyRemote(result.other, scan, report)) report.pulled++;
 					return true;
 				}
 				const pending = scan.status.get(other.id);

@@ -65,7 +65,7 @@ export interface ManagerOptions {
 
 const MAX_RETRY = 5 * 60_000;
 /** A change is not held back longer than this, however much typing goes on. */
-const MAX_CHANGE_WAIT = 15_000;
+const MAX_CHANGE_WAIT = 5000;
 
 export class SyncManager {
 	readonly engine: SyncEngine;
@@ -160,7 +160,7 @@ export class SyncManager {
 		this.update({ waiting: this.dirty.size });
 		const now = this.now();
 		this.firstChange ??= now;
-		const delay = this.options.changeDelay ?? 2000;
+		const delay = this.options.changeDelay ?? 1000;
 		// Each change pushes the sync back a little, but not for ever.
 		const latest = this.firstChange + MAX_CHANGE_WAIT;
 		this.schedule(Math.max(0, Math.min(delay, latest - now)), true);

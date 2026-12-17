@@ -5,8 +5,9 @@ node_modules/
 main.js
 *.map
 
-# Settings Obsidian writes when the plugin runs from this folder
+# What the plugin writes when it runs from this folder
 data.json
+stash/
 
 # Local configuration
 .env

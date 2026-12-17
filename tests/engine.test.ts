@@ -89,6 +89,23 @@ describe("basics", () => {
 		await world.settle();
 		expect(a.fs.snapshot()).toEqual({ "keep.md": "kept", "Private/new.md": "never uploaded" });
 	});
+
+	test("a folder that is synced again catches up with what it missed", async () => {
+		const { world, a, b } = await pair({ "keep.md": "kept\n", "Big/video.md": "old\n" });
+		a.isExcluded = (path) => path.startsWith("Big/");
+		b.fs.put("Big/video.md", "changed while the laptop left it out\n");
+		b.fs.put("Big/new.md", "made while the laptop left it out\n");
+		await world.settle();
+		expect(a.fs.text("Big/video.md")).toBe("old\n");
+		expect(a.fs.text("Big/new.md")).toBeUndefined();
+
+		a.isExcluded = undefined;
+		await a.engine.pullEverythingAgain();
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		expect(a.fs.text("Big/video.md")).toBe("changed while the laptop left it out\n");
+		expect(a.copies()).toEqual([]);
+	});
 });
 
 describe("both devices changed the same file", () => {

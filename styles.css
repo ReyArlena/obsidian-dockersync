@@ -1,0 +1,146 @@
+/* Status bar and ribbon */
+
+.dockersync-status {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-2-2);
+}
+
+.dockersync-status-icon {
+	display: inline-flex;
+}
+
+.dockersync-status-icon .svg-icon {
+	width: var(--icon-xs);
+	height: var(--icon-xs);
+}
+
+.dockersync-status.dockersync-attention,
+.dockersync-ribbon.dockersync-attention {
+	color: var(--text-warning);
+}
+
+.dockersync-busy .svg-icon {
+	animation: dockersync-spin 1.4s linear infinite;
+}
+
+@keyframes dockersync-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.dockersync-busy .svg-icon {
+		animation: none;
+	}
+}
+
+/* Status panel */
+
+.dockersync-summary {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	margin-bottom: var(--size-4-4);
+	font-weight: var(--font-semibold);
+}
+
+.dockersync-summary.dockersync-attention {
+	color: var(--text-warning);
+}
+
+.dockersync-summary-icon {
+	display: inline-flex;
+	flex-shrink: 0;
+	padding-top: var(--size-2-1);
+}
+
+.dockersync-facts {
+	display: grid;
+	grid-template-columns: max-content 1fr;
+	gap: var(--size-2-3) var(--size-4-4);
+	margin-bottom: var(--size-4-4);
+}
+
+.dockersync-fact-name {
+	color: var(--text-muted);
+}
+
+.dockersync-fact-value {
+	overflow-wrap: anywhere;
+	user-select: text;
+}
+
+/* Setup */
+
+.dockersync-passphrase {
+	margin: var(--size-4-4) 0;
+	padding: var(--size-4-4);
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-large);
+	line-height: 1.6;
+	text-align: center;
+	user-select: all;
+}
+
+.dockersync-passphrase-input {
+	width: 100%;
+	margin-bottom: var(--size-4-2);
+	font-family: var(--font-monospace);
+	resize: vertical;
+}
+
+.dockersync-warning {
+	color: var(--text-warning);
+}
+
+.dockersync-error {
+	margin: var(--size-4-2) 0;
+	padding: var(--size-4-2) var(--size-4-3);
+	border-radius: var(--radius-s);
+	background: var(--background-modifier-error);
+	color: var(--text-on-accent);
+	user-select: text;
+}
+
+.dockersync-preview {
+	margin: var(--size-4-2) 0;
+}
+
+/* Settings */
+
+.dockersync-wide-setting {
+	flex-direction: column;
+	align-items: stretch;
+	gap: var(--size-4-2);
+}
+
+.dockersync-wide-setting .setting-item-control {
+	justify-content: stretch;
+}
+
+.dockersync-excludes {
+	width: 100%;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-small);
+	resize: vertical;
+}
+
+/* Log */
+
+.dockersync-log {
+	max-height: 60vh;
+	margin: 0 0 var(--size-4-4);
+	padding: var(--size-4-2);
+	overflow: auto;
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	font-size: var(--font-ui-smaller);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+}

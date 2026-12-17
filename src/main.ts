@@ -1,5 +1,440 @@
-import { Plugin } from "obsidian";
+import { Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
+
+import { SyncLog } from "./app/log";
+import { Status, SyncManager } from "./app/manager";
+import { SyncReport } from "./core/engine";
+import { excludeMatcher } from "./core/paths";
+import { Bytes } from "./crypto/bytes";
+import { VaultKeys } from "./crypto/format";
+import { DeviceStore } from "./obsidian/device";
+import { obsidianHttp } from "./obsidian/http";
+import { DEFAULT_SETTINGS, FIXED_EXCLUDES, readSettings, Settings } from "./obsidian/settings";
+import { IdbStore } from "./obsidian/state-db";
+import { SymlinkIndex } from "./obsidian/symlinks";
+import { LogModal } from "./obsidian/ui/log-modal";
+import { MassDeleteModal } from "./obsidian/ui/mass-delete-modal";
+import { DockerSyncSettingTab } from "./obsidian/ui/settings-tab";
+import { SetupModal } from "./obsidian/ui/setup-modal";
+import { StatusModal } from "./obsidian/ui/status-modal";
+import { StatusView } from "./obsidian/ui/status-view";
+import { ObsidianFs } from "./obsidian/vault-fs";
+import { Account, ServerClient } from "./transport/client";
+
+const STASH_DAYS = 7;
+const MIB = 1024 * 1024;
+
+function defaultDeviceName(): string {
+	if (Platform.isPhone) return "Phone";
+	if (Platform.isTablet) return "Tablet";
+	return "Computer";
+}
+
+function describe(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
 export default class DockerSyncPlugin extends Plugin {
-	onload(): void {}
+	settings: Settings = { ...DEFAULT_SETTINGS };
+	device!: DeviceStore;
+	readonly log = new SyncLog();
+	readonly fs = new ObsidianFs(this.app);
+	readonly symlinks = new SymlinkIndex(this.app);
+
+	manager: SyncManager | null = null;
+	client: ServerClient | null = null;
+	account: Account | null = null;
+	/** Why sync could not be started, if it could not. */
+	problem: string | null = null;
+	starting = false;
+
+	private store: IdbStore | null = null;
+	private statusView: StatusView | null = null;
+	private listeners = new Set<() => void>();
+	private readonly fixedExcludes = excludeMatcher(FIXED_EXCLUDES);
+	private userExcludes: (path: string) => boolean = () => false;
+	private massDeleteOpen = false;
+	private lastWake = 0;
+	private chain: Promise<void> = Promise.resolve();
+	private modals = new Set<Modal>();
+	/** Notes the plugin is saving itself right before a sync. */
+	private saving = new Set<string>();
+
+	async onload(): Promise<void> {
+		this.settings = readSettings(await this.loadData());
+		this.device = new DeviceStore(this.app, defaultDeviceName());
+		this.log.debug = this.settings.debugLog;
+		this.applyExcludes();
+
+		this.statusView = new StatusView(this);
+		this.addSettingTab(new DockerSyncSettingTab(this.app, this));
+
+		this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.syncNow() });
+		this.addCommand({ id: "show-status", name: "Show sync status", callback: () => this.openStatus() });
+		this.addCommand({ id: "show-log", name: "Show sync log", callback: () => this.show(new LogModal(this.app, this.log)) });
+		this.addCommand({
+			id: "toggle-pause",
+			name: "Pause or resume syncing",
+			checkCallback: (checking) => {
+				if (!this.manager) return false;
+				if (!checking) void this.setPaused(!this.settings.paused);
+				return true;
+			},
+		});
+		this.addCommand({ id: "set-up", name: "Set up this device", callback: () => this.openSetup() });
+
+		this.registerEvent(this.app.vault.on("create", (file) => this.onCreate(file)));
+		this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
+		this.registerEvent(this.app.vault.on("delete", (file) => this.onDelete(file)));
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onRename(file, oldPath)));
+		// Typing counts as a change right away, without waiting for Obsidian to save the note.
+		this.registerEvent(
+			this.app.workspace.on("editor-change", (_editor, info) => {
+				if (info.file) this.manager?.noteChange(info.file.path);
+			}),
+		);
+		this.registerDomEvent(window, "online", () => this.wake(true));
+		this.registerDomEvent(window, "focus", () => this.wake(false));
+		this.registerDomEvent(activeDocument, "visibilitychange", () => {
+			if (activeDocument.visibilityState === "visible") this.wake(false);
+		});
+
+		// Before the layout is ready Obsidian is still finding the vault's files.
+		this.app.workspace.onLayoutReady(() => void this.startSync());
+	}
+
+	onunload(): void {
+		// A dialog left open would go on working with a plugin that is gone.
+		for (const modal of [...this.modals]) modal.close();
+		this.manager?.stop();
+		this.manager = null;
+		this.store?.close();
+		this.store = null;
+	}
+
+	// Settings
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
+		this.log.debug = this.settings.debugLog;
+	}
+
+	get configured(): boolean {
+		return this.settings.serverUrl !== "" && this.settings.vaultId !== "" && !!this.device.token && !!this.device.vaultKey;
+	}
+
+	private applyExcludes(): void {
+		this.userExcludes = excludeMatcher(this.settings.excludes.split("\n"));
+		this.symlinks.syncFolders = this.settings.syncSymlinkedFolders;
+		this.symlinks.syncFiles = this.settings.syncSymlinkedFiles;
+	}
+
+	isExcluded = (path: string): boolean => {
+		return this.fixedExcludes(path) || this.userExcludes(path) || this.symlinks.skipped(path);
+	};
+
+	/** After the exclude list or the symlink switches changed. */
+	async excludesChanged(): Promise<void> {
+		this.applyExcludes();
+		await this.saveSettings();
+		if (!this.manager) return;
+		// Files that are synced again may have changed on the server meanwhile.
+		await this.manager.engine.pullEverythingAgain();
+		this.manager.wake();
+	}
+
+	get maxFileBytes(): number {
+		const own = this.settings.maxFileMb * MIB;
+		return this.account ? Math.min(own, this.account.max_file_bytes) : own;
+	}
+
+	// Status
+
+	get status(): Status | null {
+		return this.manager?.status ?? null;
+	}
+
+	/** Calls `listener` whenever the status changes. Returns a function that stops it. */
+	watchStatus(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
+	}
+
+	private statusChanged(): void {
+		this.statusView?.render();
+		for (const listener of this.listeners) listener();
+	}
+
+	// Starting and stopping
+
+	/** Starts syncing if the device is set up. One start or stop runs at a time. */
+	startSync(): Promise<void> {
+		return this.inTurn(async () => {
+			await this.stopNow();
+			if (!this.configured) {
+				this.statusChanged();
+				return;
+			}
+			const key = this.device.vaultKey;
+			if (!key) return;
+			this.starting = true;
+			this.problem = null;
+			this.statusChanged();
+			try {
+				await this.symlinks.refresh();
+				await this.pruneStash();
+				const client = new ServerClient(obsidianHttp, this.settings.serverUrl, this.device.token);
+				this.client = client;
+				this.store = await IdbStore.open(this.device.databaseName);
+				this.manager = await SyncManager.start({
+					client,
+					vaultId: this.settings.vaultId,
+					keys: await VaultKeys.from(key),
+					fs: this.fs,
+					store: this.store,
+					deviceName: this.device.deviceName,
+					timers: window,
+					isExcluded: this.isExcluded,
+					maxFileSize: () => this.maxFileBytes,
+					stash: (path, data) => this.stash(path, data),
+					beforeSync: () => this.saveOpenNotes(),
+					onStatus: () => this.statusChanged(),
+					onReport: (report) => this.onReport(report),
+					log: (message) => this.log.add(message),
+					live: this.settings.liveUpdates,
+					interval: this.settings.syncInterval * 60_000,
+				});
+				if (this.settings.paused) this.manager.pause();
+				this.log.add(`started, ${this.manager.engine.fileCount} files known`);
+				void this.loadAccount(client);
+			} catch (error) {
+				this.problem = describe(error);
+				this.log.add(`could not start: ${this.problem}`);
+			} finally {
+				this.starting = false;
+				this.statusChanged();
+			}
+		});
+	}
+
+	stopSync(): Promise<void> {
+		return this.inTurn(() => this.stopNow());
+	}
+
+	private inTurn(work: () => Promise<void>): Promise<void> {
+		const next = this.chain.then(work, work);
+		this.chain = next.catch(() => undefined);
+		return next;
+	}
+
+	private stopNow(): Promise<void> {
+		this.manager?.stop();
+		this.manager = null;
+		this.client = null;
+		this.account = null;
+		this.store?.close();
+		this.store = null;
+		this.statusChanged();
+		return Promise.resolve();
+	}
+
+	private async loadAccount(client: ServerClient): Promise<void> {
+		try {
+			const account = await client.me();
+			if (this.client !== client) return;
+			this.account = account;
+			this.statusChanged();
+		} catch {
+			// The next sync reports what is wrong.
+		}
+	}
+
+	/** Asks the server again how much storage is used. */
+	refreshAccount(): void {
+		if (this.client) void this.loadAccount(this.client);
+	}
+
+	/** Forgets the sign-in and the local sync state. The files stay as they are. */
+	async disconnect(): Promise<void> {
+		const client = this.client;
+		const deviceId = this.device.deviceId;
+		await this.stopSync();
+		if (client && deviceId !== null) {
+			try {
+				await client.signOutDevice(deviceId);
+			} catch {
+				// The server may be out of reach. The sign-in is forgotten here either way.
+			}
+		}
+		this.device.signOut();
+		await this.resetState();
+		this.settings.vaultId = "";
+		this.settings.vaultLabel = "";
+		this.settings.paused = false;
+		await this.saveSettings();
+		this.statusChanged();
+	}
+
+	/** Empties the local sync state, before the device is connected to a vault. */
+	async resetState(): Promise<void> {
+		const store = await IdbStore.open(this.device.databaseName);
+		try {
+			await store.clear();
+		} finally {
+			store.close();
+		}
+	}
+
+	// Actions
+
+	async syncNow(): Promise<void> {
+		if (!this.manager) {
+			if (this.configured) await this.startSync();
+			else this.openSetup();
+			return;
+		}
+		if (this.settings.paused) {
+			new Notice("Syncing is paused.");
+			return;
+		}
+		await this.manager.syncNow();
+	}
+
+	async setPaused(paused: boolean): Promise<void> {
+		this.settings.paused = paused;
+		await this.saveSettings();
+		if (paused) this.manager?.pause();
+		else this.manager?.resume();
+		this.statusChanged();
+	}
+
+	/** Opens a dialog that is closed again when the plugin is switched off. */
+	show(modal: Modal): void {
+		this.modals.add(modal);
+		const close = modal.onClose.bind(modal);
+		modal.onClose = () => {
+			this.modals.delete(modal);
+			close();
+		};
+		modal.open();
+	}
+
+	openStatus(): void {
+		if (this.configured || this.manager) this.show(new StatusModal(this.app, this));
+		else this.openSetup();
+	}
+
+	openSetup(): void {
+		this.show(new SetupModal(this.app, this));
+	}
+
+	openSettings(): void {
+		// Not part of the public API, so it may be missing.
+		const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting;
+		setting?.open();
+		setting?.openTabById(this.manifest.id);
+	}
+
+	private wake(now: boolean): void {
+		if (!now && Date.now() - this.lastWake < 20_000) return;
+		this.lastWake = Date.now();
+		this.manager?.wake();
+	}
+
+	private onReport(report: SyncReport): void {
+		if (report.pulled + report.pushed > 0) {
+			this.log.add(`synced: ${report.pulled} from the server, ${report.pushed} to the server`);
+		}
+		if (report.conflicts.length === 1) {
+			const conflict = report.conflicts[0];
+			new Notice(`"${conflict?.path}" was changed on two devices. Both versions were kept.`, 10_000);
+		} else if (report.conflicts.length > 1) {
+			new Notice(`${report.conflicts.length} files were changed on two devices. Both versions were kept.`, 10_000);
+		}
+		if (report.heldDeletes > 0 && !this.massDeleteOpen) {
+			this.massDeleteOpen = true;
+			this.show(new MassDeleteModal(this.app, this, report.heldDeletes, () => (this.massDeleteOpen = false)));
+		}
+	}
+
+	// Vault events
+
+	private onCreate(file: TAbstractFile): void {
+		if (!(file instanceof TFile) || !this.manager || this.fs.wroteIt(file.path, file.stat.mtime)) return;
+		const path = file.path;
+		// A new file may be a link, which has to be known before it is synced.
+		void this.symlinks.check(path).then(() => this.manager?.noteChange(path));
+	}
+
+	private onModify(file: TAbstractFile): void {
+		if (!(file instanceof TFile) || this.fs.wroteIt(file.path, file.stat.mtime)) return;
+		// The sync that asked for the save is about to pick the change up.
+		if (this.saving.has(file.path)) return;
+		this.manager?.noteChange(file.path);
+	}
+
+	private onDelete(file: TAbstractFile): void {
+		if (!(file instanceof TFile) || this.fs.removedIt(file.path)) return;
+		this.manager?.noteChange(file.path);
+	}
+
+	private onRename(file: TAbstractFile, oldPath: string): void {
+		if (!(file instanceof TFile) || this.fs.renamedIt(file.path)) return;
+		this.manager?.noteRename(oldPath, file.path);
+	}
+
+	/** Writes what is typed but not saved yet, so a sync works with what is on the screen. */
+	private async saveOpenNotes(): Promise<void> {
+		const views: TextFileView[] = [];
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf.view instanceof TextFileView && leaf.view.file) views.push(leaf.view);
+		});
+		for (const view of views) {
+			const file = view.file;
+			if (!file) continue;
+			try {
+				if (view.getViewData() === (await this.app.vault.cachedRead(file))) continue;
+				this.saving.add(file.path);
+				await view.save();
+			} catch (error) {
+				this.log.detail(`could not save ${file.path} before syncing: ${describe(error)}`);
+			} finally {
+				this.saving.delete(file.path);
+			}
+		}
+	}
+
+	// Stash
+
+	private get stashDir(): string {
+		return `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/stash`;
+	}
+
+	/** Keeps a copy of a note that a merge is about to replace. */
+	private async stash(path: string, data: Bytes): Promise<void> {
+		const adapter = this.app.vault.adapter;
+		try {
+			if (!(await adapter.exists(this.stashDir))) await adapter.mkdir(this.stashDir);
+			const name = `${Date.now()} ${path.replace(/[\\/]/g, "__")}`;
+			const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+			await adapter.writeBinary(`${this.stashDir}/${name}`, copy);
+			this.log.detail(`kept a copy of ${path} in the stash before merging`);
+		} catch (error) {
+			this.log.add(`could not stash ${path}: ${describe(error)}`);
+		}
+	}
+
+	private async pruneStash(): Promise<void> {
+		const adapter = this.app.vault.adapter;
+		try {
+			if (!(await adapter.exists(this.stashDir))) return;
+			const cutoff = Date.now() - STASH_DAYS * 24 * 60 * 60 * 1000;
+			for (const file of (await adapter.list(this.stashDir)).files) {
+				const name = file.slice(file.lastIndexOf("/") + 1);
+				const time = Number(name.split(" ")[0]);
+				if (Number.isFinite(time) && time < cutoff) await adapter.remove(file);
+			}
+		} catch (error) {
+			this.log.detail(`could not tidy the stash: ${describe(error)}`);
+		}
+	}
 }

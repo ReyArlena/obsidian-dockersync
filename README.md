@@ -19,6 +19,28 @@ Your vault is encrypted with a key that is made on your first device. A six-word
 by the plugin, lets your other devices get that key. Keep the passphrase in a password manager: the
 server cannot recover it for you.
 
+## Setting up a device
+
+1. Create a user on the server: `dockersync user add <name>`. It prints an account key.
+2. In Obsidian, run the command "Set up this device" and enter the server address, the user name and
+   the account key.
+3. On your first device, create a vault and save the passphrase that is shown. On every other device,
+   join that vault and enter the passphrase.
+4. Look at what the first sync will do, and start it. Nothing is deleted by the first sync.
+
+## What it does when two devices change the same note
+
+- Changes to different lines are merged.
+- Changes to the same lines keep both versions: the other device's stays as the note, this device's is
+  saved next to it as `Note (conflict, <device>, <date>).md`. Nothing is written into your notes.
+- An edit wins over a deletion. A deleted note that was edited elsewhere comes back.
+- An unusually large deletion is held back until you confirm it.
+
+The state of sync is in the status bar, and behind the cloud icon in the ribbon on phones.
+
+Not synced: the `.obsidian` folder (planned), empty folders, symbolic links unless you switch them on,
+and whatever is on the exclude list of the device. Requires Obsidian 1.13 or later.
+
 ## Development
 
 ```sh
