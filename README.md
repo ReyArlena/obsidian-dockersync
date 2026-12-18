@@ -100,6 +100,17 @@ To try the plugin, link this folder into a test vault and enable it under Commun
 ln -s "$PWD" "/path/to/vault/.obsidian/plugins/dockersync"
 ```
 
+To try it in several vaults at once, each needs a plugin folder of its own, or they would share one
+settings file. List the vaults in a `.env` file here, separated by `:` (`;` on Windows), and every build
+is copied into each of them:
+
+```sh
+DOCKERSYNC_DEV_VAULTS="/path/to/vault one:/path/to/vault two"
+```
+
+With the [Hot Reload](https://github.com/pjeby/hot-reload) plugin enabled in those vaults, a new build is
+loaded as soon as it is copied.
+
 The encryption test vectors in `spec/` come from the server repository. `bun run sync-spec` copies them
 again.
 
