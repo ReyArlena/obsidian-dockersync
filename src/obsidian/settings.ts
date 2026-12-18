@@ -40,7 +40,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	syncCoreSettings: false,
 	syncAppearance: false,
 	syncPluginSettings: false,
-	shareProperty: "share",
+	shareProperty: "dockersync-share",
 };
 
 /** Never synced, whatever the exclude list says. */

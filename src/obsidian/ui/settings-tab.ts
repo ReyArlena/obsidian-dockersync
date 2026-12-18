@@ -4,7 +4,7 @@ import { PluginRow, versionsDiffer } from "../../app/plugin-list";
 import type DockerSyncPlugin from "../../main";
 import type { ConfigSetting } from "../../main";
 import { DeviceInfo } from "../../transport/client";
-import { FIXED_EXCLUDES } from "../settings";
+import { DEFAULT_SETTINGS, FIXED_EXCLUDES } from "../settings";
 import { confirm } from "./confirm";
 import { DeletedModal } from "./deleted-modal";
 import { SharesModal } from "./shares-modal";
@@ -20,6 +20,9 @@ function describe(error: unknown): string {
 
 export class DockerSyncSettingTab extends PluginSettingTab {
 	private excludeTimer: number | null = null;
+	/** The name typed for the share property, until it is used. */
+	private shareName: string | null = null;
+	private shareTimer: number | null = null;
 	private devices: { list: Pick<DeviceInfo, "id" | "name" | "last_seen_at">[]; current: number } | null = null;
 	private devicesProblem: string | null = null;
 	private devicesLoadedAt = 0;
@@ -56,6 +59,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 
 	hide(): void {
 		this.flushExcludes();
+		this.flushShareName();
 		this.developerOpen = false;
 		this.foldDeveloper?.();
 		super.hide();
@@ -421,16 +425,18 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			},
 			{
 				name: "Property for the link",
-				desc: "The link of a shared note is written to this property of the note, and removed when sharing stops. Changing it by hand does not share or unshare anything: it is put back. Leave empty to keep links out of your notes.",
+				desc: "The link of a shared note is written to this property of the note, and removed when sharing stops. Changing it by hand does not share or unshare anything: it is put back. With another name here, the links move to that property. Leave empty to keep links out of your notes.",
 				aliases: ["frontmatter"],
 				render: (setting) => {
 					setting.addText((text) =>
 						text
-							.setPlaceholder("share")
-							.setValue(plugin.settings.shareProperty)
-							.onChange(async (value) => {
-								plugin.settings.shareProperty = value.trim();
-								await plugin.saveSettings();
+							.setPlaceholder(DEFAULT_SETTINGS.shareProperty)
+							.setValue(this.shareName ?? plugin.settings.shareProperty)
+							.onChange((value) => {
+								// Used once typing has stopped: every letter would be a property of its own otherwise.
+								this.shareName = value.trim();
+								if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
+								this.shareTimer = window.setTimeout(() => this.flushShareName(), 1500);
 							}),
 					);
 				},
@@ -477,6 +483,18 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 				},
 			},
 		];
+	}
+
+	private flushShareName(): void {
+		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
+		this.shareTimer = null;
+		const { plugin } = this;
+		const name = this.shareName;
+		this.shareName = null;
+		if (name === null || name === plugin.settings.shareProperty) return;
+		const before = plugin.settings.shareProperty;
+		plugin.settings.shareProperty = name;
+		void plugin.saveSettings().then(() => plugin.shares.propertyRenamed(before));
 	}
 
 	private flushExcludes(): void {

@@ -346,6 +346,33 @@ export class ShareManager {
 		);
 	}
 
+	/**
+	 * The property got another name in the settings. This server's links
+	 * leave the property that had them, and are written to the new one.
+	 */
+	async propertyRenamed(before: string): Promise<void> {
+		const { app } = this.plugin;
+		const name = this.property;
+		const base = this.base;
+		before = before.trim();
+		if (before !== "" && before !== name && base !== null) {
+			for (const file of app.vault.getMarkdownFiles()) {
+				const value: unknown = app.metadataCache.getFileCache(file)?.frontmatter?.[before];
+				if (typeof value !== "string" || !value.startsWith(`${base}/`)) continue;
+				const url = this.loaded ? this.shareOf(file)?.url : undefined;
+				try {
+					await app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+						delete frontmatter[before];
+						if (name !== "" && url !== undefined) frontmatter[name] = url;
+					});
+				} catch (error) {
+					this.plugin.log.add(`could not move the share link in ${file.path}: ${describe(error)}`);
+				}
+			}
+		}
+		this.checkProperties();
+	}
+
 	private checkProperties(): void {
 		if (this.property === "" || !this.loaded) return;
 		const { app } = this.plugin;

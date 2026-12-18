@@ -100,10 +100,10 @@ page that anyone with the link can read. Nothing else about the vault becomes pu
 - The page follows the note. A few seconds after an edit has synced, the page is made again.
 - Links to other notes work if those notes are shared too. Otherwise they lead to a page that says
   the note is not currently shared. Nothing about an unshared note is revealed, not even its name.
-- The link is written to a property of the note (`share` unless you change the name in the settings).
-  The property only shows what the server knows: changing or removing it by hand does not share or
-  unshare anything, and it is put back. A value of your own in that property is left alone in notes
-  that are not shared.
+- The link is written to a property of the note, `dockersync-share` unless you change the name in
+  the settings. The property only shows what the server knows: changing or removing it by hand does
+  not share or unshare anything, and it is put back. A value of your own in that property is left
+  alone in notes that are not shared.
 - "Stop sharing" takes the page down. So does deleting the note.
 - "Show shared notes" in the command palette lists everything that is shared.
 
