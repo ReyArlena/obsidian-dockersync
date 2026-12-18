@@ -5,7 +5,7 @@
 // version the server has. Everything else is settled here.
 
 import { Bytes, fromUtf8, newId, utf8 } from "../crypto/bytes";
-import { Meta, VaultKeys } from "../crypto/format";
+import { Meta, normalisePath, VaultKeys } from "../crypto/format";
 import { mergeText } from "./merge";
 import { conflictPath, isMergeable, restoredPath } from "./paths";
 import {
@@ -356,11 +356,48 @@ export class SyncEngine {
 		}
 
 		const untracked = new Set(listed.keys());
-		await this.findRenames(missing, untracked, listed, status);
+		await this.findRespelled(missing, untracked, listed, status);
+		await this.findRenames(
+			missing.filter((entry) => !status.has(entry.id)),
+			untracked,
+			listed,
+			status,
+		);
 		for (const entry of missing) {
 			if (!status.has(entry.id)) status.set(entry.id, { kind: "missing" });
 		}
 		return { status, untracked };
+	}
+
+	/**
+	 * A file that is gone and a new file whose name differs only in case are
+	 * one file, whatever is in it: to the server the two spellings are one
+	 * path, and so they are to the file systems of macOS, Windows and phones.
+	 */
+	private async findRespelled(
+		missing: Entry[],
+		untracked: Set<string>,
+		listed: Map<string, FileStat>,
+		status: Map<string, LocalStatus>,
+	): Promise<void> {
+		if (missing.length === 0 || untracked.size === 0) return;
+		const spelled = new Map<string, string[]>();
+		for (const path of untracked) {
+			const key = normalisePath(path);
+			spelled.set(key, [...(spelled.get(key) ?? []), path]);
+		}
+		for (const entry of missing) {
+			const found = spelled.get(normalisePath(entry.at ?? entry.path)) ?? [];
+			const to = found[0];
+			const stat = to === undefined ? undefined : listed.get(to);
+			if (found.length !== 1 || to === undefined || !stat) continue;
+			spelled.delete(normalisePath(to));
+			const same = await this.matches(entry, stat);
+			// `matches` may have noted a new time for the file.
+			await this.setEntry({ ...(this.entries.get(entry.id) ?? entry), at: to });
+			untracked.delete(to);
+			status.set(entry.id, { kind: "moved", to, modified: !same });
+		}
 	}
 
 	/**
@@ -413,12 +450,36 @@ export class SyncEngine {
 		}
 	}
 
-	/** Moves whatever is at `path` aside, so another file can take the path. */
-	private async vacate(path: string, scan: Scan): Promise<void> {
-		if (!(await this.fs.stat(path))) return;
-		const aside = await this.freePath(path);
-		await this.fs.rename(path, aside);
+	/**
+	 * The name of the file that is at `path` on this device, or null if there
+	 * is none. Where the file system ignores case (macOS, Windows, phones) the
+	 * file can be spelled differently from `path`, and it may be a synced file
+	 * that the engine knows under that other spelling.
+	 */
+	private async nameOf(path: string, scan: Scan): Promise<string | null> {
+		if (!(await this.fs.stat(path))) return null;
+		if (scan.untracked.has(path)) return path;
+		// A synced file that is gone is not what is at its path now.
 		const id = this.where.get(path);
+		if (id !== undefined && scan.status.get(id)?.kind !== "missing") return path;
+		// Rare from here on, so looking through every file is fine.
+		const files = await this.fs.list();
+		if (files.some((file) => file.path === path)) return path;
+		const key = normalisePath(path);
+		return files.find((file) => normalisePath(file.path) === key)?.path ?? path;
+	}
+
+	/**
+	 * Moves whatever is at `path` aside, so another file can take the path.
+	 * Not the file named `except`: that is the one about to be renamed to
+	 * `path`, when only the case of its name changes.
+	 */
+	private async vacate(path: string, scan: Scan, except?: string): Promise<void> {
+		const name = await this.nameOf(path, scan);
+		if (name === null || name === except) return;
+		const aside = await this.freePath(path);
+		await this.fs.rename(name, aside);
+		const id = this.where.get(name);
 		const entry = id ? this.entries.get(id) : undefined;
 		if (entry) {
 			const before = scan.status.get(entry.id);
@@ -426,10 +487,10 @@ export class SyncEngine {
 			await this.setEntry({ ...entry, at: aside });
 			scan.status.set(entry.id, { kind: "moved", to: aside, modified: modified ?? false });
 		} else {
-			scan.untracked.delete(path);
+			scan.untracked.delete(name);
 			scan.untracked.add(aside);
 		}
-		this.log(`moved ${path} aside to ${aside}`);
+		this.log(`moved ${name} aside to ${aside}`);
 	}
 
 	/** Saves this device's version of a file next to it and notes the conflict. */
@@ -536,7 +597,7 @@ export class SyncEngine {
 			// A rename made here stays, unless the file was renamed elsewhere too.
 			if (status.kind === "moved" && !pathChanged) target = here;
 			if (here !== target) {
-				await this.vacate(target, scan);
+				await this.vacate(target, scan, here);
 				await this.fs.rename(here, target);
 			}
 			if (!contentChanged) dirty = edited;
@@ -580,8 +641,16 @@ export class SyncEngine {
 			scan.status.set(record.id, CLEAN);
 		};
 
-		const occupant = await this.fs.stat(path);
-		if (occupant && this.where.has(path)) {
+		// The file in the way may be spelled differently where case is ignored.
+		const name = await this.nameOf(path, scan);
+		if (name !== null && name !== path && !this.where.has(name)) {
+			// Not synced yet: it takes the spelling of the file it meets.
+			await this.fs.rename(name, path);
+			scan.untracked.delete(name);
+			scan.untracked.add(path);
+		}
+		const occupant = name === null ? null : await this.fs.stat(path);
+		if (occupant && name !== null && this.where.has(name)) {
 			await this.vacate(path, scan);
 		} else if (occupant) {
 			// A file was made at the same path on this device and on another.

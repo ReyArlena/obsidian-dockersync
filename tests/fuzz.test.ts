@@ -19,9 +19,12 @@ function random(seed: number): () => number {
 }
 
 const NAMES = ["a.md", "b.md", "c.md", "Folder/a.md", "Folder/d.md", "data.bin"];
+/** Names that clash where the file system ignores case. */
+const CASE_NAMES = ["a.md", "A.md", "b.md", "B.md", "Folder/a.md", "Folder/A.md", "c.md"];
 
 interface Run {
 	world: World;
+	names: string[];
 	next: () => number;
 	/** Every line ever written. */
 	written: Set<string>;
@@ -52,8 +55,8 @@ async function step(run: Run, counter: { value: number }): Promise<void> {
 		run.steps.push(`${device.name} syncs`);
 		await device.syncClean({ allowMassDelete: true });
 	} else if (roll < 0.45 || paths.length === 0) {
-		const path = pick(run, NAMES);
-		if (device.fs.files.has(path)) return;
+		const path = pick(run, run.names);
+		if (await device.fs.stat(path)) return;
 		run.steps.push(`${device.name} creates ${path}`);
 		device.fs.put(path, `${token()}\n`);
 	} else if (roll < 0.75) {
@@ -64,8 +67,10 @@ async function step(run: Run, counter: { value: number }): Promise<void> {
 		device.fs.put(path, lines.join("\n") + "\n");
 	} else if (roll < 0.87) {
 		const from = pick(run, paths);
-		const to = pick(run, NAMES);
-		if (device.fs.files.has(to)) return;
+		const to = pick(run, run.names);
+		// Free, or the same file under a name that differs only in case.
+		const caseOnly = device.fs.ignoreCase && from !== to && from.toLowerCase() === to.toLowerCase();
+		if ((await device.fs.stat(to)) && !caseOnly) return;
 		run.steps.push(`${device.name} renames ${from} to ${to}`);
 		device.fs.move(from, to);
 		// Half of the renames are reported, as when Obsidian is open.
@@ -81,10 +86,14 @@ async function step(run: Run, counter: { value: number }): Promise<void> {
 	}
 }
 
-async function fuzz(seed: number, devices: number, steps: number): Promise<void> {
+async function fuzz(seed: number, devices: number, steps: number, ignoringCase = 0): Promise<void> {
 	const world = new World();
-	for (let i = 0; i < devices; i++) await world.device(`Device ${i + 1}`);
-	const run: Run = { world, next: random(seed), written: new Set(), atRisk: new Set(), steps: [] };
+	for (let i = 0; i < devices; i++) {
+		const device = await world.device(`Device ${i + 1}`);
+		device.fs.ignoreCase = i < ignoringCase;
+	}
+	const names = ignoringCase > 0 ? CASE_NAMES : NAMES;
+	const run: Run = { world, names, next: random(seed), written: new Set(), atRisk: new Set(), steps: [] };
 	const counter = { value: 1 };
 
 	try {
@@ -116,4 +125,10 @@ test("two devices always converge", async () => {
 
 test("three devices always converge", async () => {
 	for (let seed = 1001; seed <= 1200; seed++) await fuzz(seed, 3, 50);
+}, 120_000);
+
+test("devices converge when some of their file systems ignore case", async () => {
+	for (let seed = 2001; seed <= 2150; seed++) await fuzz(seed, 2, 30, 1);
+	for (let seed = 2201; seed <= 2300; seed++) await fuzz(seed, 2, 30, 2);
+	for (let seed = 2401; seed <= 2500; seed++) await fuzz(seed, 3, 50, 2);
 }, 120_000);

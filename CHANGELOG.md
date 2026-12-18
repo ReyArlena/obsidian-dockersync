@@ -37,3 +37,7 @@ All notable changes to Docker Sync are documented here. The format follows
   work, and the link is kept in a property of the note.
 - Large files are sent in parts, so a proxy that limits request size is not
   in the way.
+- Names that differ only in upper and lower case count as one name, so a
+  vault syncs between file systems that tell them apart and those that do
+  not (macOS, Windows, phones).
+- Two notes can swap names.

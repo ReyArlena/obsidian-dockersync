@@ -307,6 +307,77 @@ describe("delete, rename and create against each other", () => {
 		expect(new Set(paths.map((path) => path.toLowerCase())).size).toBe(2);
 	});
 
+	test("two notes that swap names", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n", "c.md": "three\n" });
+		// As it happens in Obsidian: three renames, each of them reported.
+		for (const [from, to] of [
+			["a.md", "tmp.md"],
+			["b.md", "a.md"],
+			["tmp.md", "b.md"],
+		] as const) {
+			a.fs.move(from, to);
+			a.engine.noteRename(from, to);
+		}
+		await a.syncClean();
+		await world.settle();
+		const swapped = { "a.md": "two\n", "b.md": "one\n", "c.md": "three\n" };
+		expect(a.fs.snapshot()).toEqual(swapped);
+		expect(b.fs.snapshot()).toEqual(swapped);
+		// The notes kept their histories: each is the same file under the other's name.
+		expect(a.engine.entryAt("a.md")?.version).toBe(2);
+		expect(b.fs.trash).toEqual([]);
+
+		// Three go round, while the other device edits one of them.
+		for (const [from, to] of [
+			["a.md", "tmp.md"],
+			["c.md", "a.md"],
+			["b.md", "c.md"],
+			["tmp.md", "b.md"],
+		] as const) {
+			b.fs.move(from, to);
+			b.engine.noteRename(from, to);
+		}
+		a.fs.put("c.md", "three, edited\n");
+		await a.syncClean();
+		await world.settle();
+		const turned = { "a.md": "three, edited\n", "b.md": "two\n", "c.md": "one\n" };
+		expect(a.fs.snapshot()).toEqual(turned);
+		expect(b.fs.snapshot()).toEqual(turned);
+	});
+
+	test("a rename that only changes the case of a name, where the file system ignores case", async () => {
+		const { world, a, b } = await pair({ "Note.md": "text\n", "Folder/Other.md": "more\n" });
+		b.fs.ignoreCase = true;
+		// Made on the device that tells the names apart, applied on the one that does not.
+		a.fs.move("Note.md", "note.md");
+		await a.syncClean();
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "Folder/Other.md": "more\n", "note.md": "text\n" });
+		expect(b.fs.trash).toEqual([]);
+		// And the other way round, with an edit on the far side at the same time.
+		b.fs.move("Folder/Other.md", "Folder/OTHER.md");
+		a.fs.put("Folder/Other.md", "more, edited\n");
+		await a.syncClean();
+		await world.settle();
+		const after = { "Folder/OTHER.md": "more, edited\n", "note.md": "text\n" };
+		expect(a.fs.snapshot()).toEqual(after);
+		expect(b.fs.snapshot()).toEqual(after);
+	});
+
+	test("a new file whose name is taken in another case, where the file system ignores case", async () => {
+		const { world, a, b } = await pair();
+		b.fs.ignoreCase = true;
+		a.fs.put("Plan.md", "from the laptop\n");
+		await a.syncClean();
+		// Written on the phone before it heard of the laptop's file.
+		b.fs.put("plan.md", "from the phone\n");
+		await world.settle();
+		// Both texts are kept, under names that differ in more than case.
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		expect(Object.values(b.fs.snapshot()).sort()).toEqual(["from the laptop\n", "from the phone\n"]);
+		expect(new Set(Object.keys(b.fs.snapshot()).map((path) => path.toLowerCase())).size).toBe(2);
+	});
+
 	test("a file replaced by a new one under the same name", async () => {
 		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n" });
 		// On the laptop a.md is deleted and b.md takes its name.

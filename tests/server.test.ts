@@ -177,6 +177,28 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 		expect(Object.values(laptop.fs.snapshot()).sort()).toEqual(["laptop\n", "phone\n"]);
 	});
 
+	test("two notes swap names through the real server", async () => {
+		const vault = await newVault(await signedIn("Setup"));
+		const laptop = await join("Laptop", vault);
+		const phone = await join("Phone", vault);
+		await laptop.fs.write("a.md", new TextEncoder().encode("one\n"));
+		await laptop.fs.write("b.md", new TextEncoder().encode("two\n"));
+		await laptop.sync();
+		await phone.sync();
+		for (const [from, to] of [
+			["a.md", "tmp.md"],
+			["b.md", "a.md"],
+			["tmp.md", "b.md"],
+		] as const) {
+			await laptop.fs.rename(from, to);
+			laptop.engine.noteRename(from, to);
+		}
+		expect((await laptop.sync()).errors).toEqual([]);
+		expect((await phone.sync()).errors).toEqual([]);
+		expect(phone.fs.snapshot()).toEqual({ "a.md": "two\n", "b.md": "one\n" });
+		expect(laptop.fs.snapshot()).toEqual(phone.fs.snapshot());
+	});
+
 	test("a large file crosses in several chunks", async () => {
 		const vault = await newVault(await signedIn("Setup"));
 		const laptop = await join("Laptop", vault);
