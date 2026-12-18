@@ -2,11 +2,12 @@
 // never synced. Losing it is safe: the next sync finds that the files already
 // match and adopts them again.
 
-import { ConflictNote, Entry, StateStore, StoredState } from "../core/types";
+import { ConflictNote, Entry, HeldFile, StateStore, StoredState } from "../core/types";
 
 const ENTRIES = "entries";
 const CONFLICTS = "conflicts";
 const META = "meta";
+const HELD = "held";
 
 function done<T>(request: IDBRequest<T>): Promise<T> {
 	return new Promise((resolve, reject) => {
@@ -19,12 +20,15 @@ export class IdbStore implements StateStore {
 	private constructor(private readonly db: IDBDatabase) {}
 
 	static async open(name: string, factory: IDBFactory = indexedDB): Promise<IdbStore> {
-		const request = factory.open(name, 1);
+		const request = factory.open(name, 2);
 		request.onupgradeneeded = () => {
 			const db = request.result;
-			db.createObjectStore(ENTRIES, { keyPath: "id" });
-			db.createObjectStore(CONFLICTS, { keyPath: "copy" });
-			db.createObjectStore(META);
+			const has = (store: string): boolean => db.objectStoreNames.contains(store);
+			if (!has(ENTRIES)) db.createObjectStore(ENTRIES, { keyPath: "id" });
+			if (!has(CONFLICTS)) db.createObjectStore(CONFLICTS, { keyPath: "copy" });
+			if (!has(META)) db.createObjectStore(META);
+			// Added with the second version of the database.
+			if (!has(HELD)) db.createObjectStore(HELD, { keyPath: "path" });
 		};
 		return new IdbStore(await done(request));
 	}
@@ -45,7 +49,8 @@ export class IdbStore implements StateStore {
 		const seq = (await done(this.store(META, "readonly").get("seq"))) as number | undefined;
 		const entries = (await done(this.store(ENTRIES, "readonly").getAll())) as Entry[];
 		const conflicts = (await done(this.store(CONFLICTS, "readonly").getAll())) as ConflictNote[];
-		return { seq: seq ?? 0, entries, conflicts };
+		const held = (await done(this.store(HELD, "readonly").getAll())) as HeldFile[];
+		return { seq: seq ?? 0, entries, conflicts, held };
 	}
 
 	async setSeq(seq: number): Promise<void> {
@@ -68,8 +73,16 @@ export class IdbStore implements StateStore {
 		await done(this.store(CONFLICTS, "readwrite").delete(copy));
 	}
 
+	async putHeld(held: HeldFile): Promise<void> {
+		await done(this.store(HELD, "readwrite").put(held));
+	}
+
+	async removeHeld(path: string): Promise<void> {
+		await done(this.store(HELD, "readwrite").delete(path));
+	}
+
 	/** Forgets everything, for when the device is connected to another vault. */
 	async clear(): Promise<void> {
-		for (const name of [ENTRIES, CONFLICTS, META]) await done(this.store(name, "readwrite").clear());
+		for (const name of [ENTRIES, CONFLICTS, META, HELD]) await done(this.store(name, "readwrite").clear());
 	}
 }

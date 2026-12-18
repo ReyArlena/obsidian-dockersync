@@ -2,7 +2,6 @@ import { App, Modal, setIcon, Setting } from "obsidian";
 
 import type DockerSyncPlugin from "../../main";
 import { LiveState } from "../../transport/live";
-import { ConflictModal } from "./conflict-modal";
 import { LogModal } from "./log-modal";
 import { ago, bytes, count, summarise } from "./text";
 
@@ -111,25 +110,20 @@ export class StatusModal extends Modal {
 		);
 	}
 
+	/** Always there, so that it is known where conflicts are found when there are some. */
 	private renderConflicts(): void {
-		const manager = this.plugin.manager;
-		const conflicts = manager?.engine.conflicts ?? [];
-		if (!manager || conflicts.length === 0) return;
-
+		const { plugin } = this;
+		const open = plugin.status?.conflicts ?? 0;
 		new Setting(this.contentEl)
 			.setName("Conflicts")
-			.setDesc("These files were changed on two devices in the same place. Both versions were kept.")
-			.setHeading();
-		for (const conflict of conflicts) {
-			new Setting(this.contentEl)
-				.setName(conflict.path)
-				.setDesc(`This device's version: ${conflict.copy}`)
-				.addButton((button) =>
-					button
-						.setButtonText("Review")
-						.setCta()
-						.onClick(() => this.plugin.show(new ConflictModal(this.app, this.plugin, conflict, () => this.render()))),
-				);
-		}
+			.setDesc(
+				open === 0
+					? "None. A file that differs between this device and the server in a way sync cannot settle by itself is listed there."
+					: `${count(open, "file needs", "files need")} your decision.`,
+			)
+			.addButton((button) => {
+				button.setButtonText(`View conflicts (${open})`).onClick(() => plugin.openConflicts());
+				if (open > 0) button.setCta();
+			});
 	}
 }

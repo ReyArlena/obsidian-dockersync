@@ -28,6 +28,7 @@ export interface Status {
 	live: LiveState;
 	/** Files changed on this device that are not uploaded yet. */
 	waiting: number;
+	/** Conflicts that are still open: kept as two files, or held for a decision. */
 	conflicts: number;
 	/** Deletions that wait for a confirmation because there are unusually many. */
 	heldDeletes: number;
@@ -46,11 +47,14 @@ export interface ManagerOptions {
 	maxFileSize?: () => number | undefined;
 	stash?: EngineOptions["stash"];
 	mayWrite?: EngineOptions["mayWrite"];
-	replaceOnConflict?: EngineOptions["replaceOnConflict"];
-	keepMine?: EngineOptions["keepMine"];
+	holdOnConflict?: EngineOptions["holdOnConflict"];
+	holdEdit?: EngineOptions["holdEdit"];
+	takeTheirs?: EngineOptions["takeTheirs"];
 	forgetWhenMissing?: EngineOptions["forgetWhenMissing"];
 	/** Called before each sync, for example to save what is open in an editor. */
 	beforeSync?: () => Promise<void>;
+	/** Called after every sync that reached the server, whether it did anything or not. */
+	afterSync?: (report: SyncReport) => Promise<void>;
 	onStatus?: (status: Status) => void;
 	/** Called after every sync that did something or found a problem. */
 	onReport?: (report: SyncReport) => void;
@@ -102,7 +106,7 @@ export class SyncManager {
 			lastError: null,
 			live: "off",
 			waiting: 0,
-			conflicts: engine.conflicts.length,
+			conflicts: engine.conflicts.length + engine.heldFiles.length,
 			heldDeletes: 0,
 		};
 		this.live =
@@ -136,8 +140,9 @@ export class SyncManager {
 			maxFileSize: options.maxFileSize,
 			stash: options.stash,
 			mayWrite: options.mayWrite,
-			replaceOnConflict: options.replaceOnConflict,
-			keepMine: options.keepMine,
+			holdOnConflict: options.holdOnConflict,
+			holdEdit: options.holdEdit,
+			takeTheirs: options.takeTheirs,
 			forgetWhenMissing: options.forgetWhenMissing,
 			now: options.now,
 			log: options.log,
@@ -212,6 +217,26 @@ export class SyncManager {
 		this.live?.stop();
 	}
 
+	/**
+	 * Does something to the engine between two syncs: waits for a running
+	 * sync, keeps the next from starting meanwhile, and syncs afterwards.
+	 */
+	async between<T>(work: () => Promise<T>): Promise<T> {
+		while (this.running) await this.running;
+		let finish: () => void = () => undefined;
+		const busy: Promise<null> = new Promise<void>((resolve) => (finish = resolve)).then(() => null);
+		this.running = busy;
+		try {
+			return await work();
+		} finally {
+			if (this.running === busy) this.running = null;
+			finish();
+			this.again = false;
+			this.update({ conflicts: this.engine.conflicts.length + this.engine.heldFiles.length });
+			this.schedule(0);
+		}
+	}
+
 	/** Syncs now and waits for it. Returns null if the sync failed, the status says why. */
 	async syncNow(options: SyncOptions = {}): Promise<SyncReport | null> {
 		if (this.stopped) return null;
@@ -278,11 +303,12 @@ export class SyncManager {
 				lastSync: failed ? this.current.lastSync : this.now(),
 				lastError: failed ? (report.errors[0] ?? null) : null,
 				waiting: this.dirty.size,
-				conflicts: this.engine.conflicts.length,
+				conflicts: this.engine.conflicts.length + this.engine.heldFiles.length,
 				heldDeletes: report.heldDeletes,
 			});
 			for (const error of report.errors) this.options.log?.(`error: ${error}`);
-			const active = report.pulled + report.pushed + report.conflicts.length + report.heldDeletes > 0;
+			await this.options.afterSync?.(report);
+			const active = report.pulled + report.pushed + report.conflicts.length + report.held.length + report.heldDeletes > 0;
 			if (active || failed) this.options.onReport?.(report);
 			if (failed) this.retryLater();
 			return report;

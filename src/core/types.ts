@@ -52,10 +52,26 @@ export interface ConflictNote {
 	time: number;
 }
 
+/**
+ * A file that differs between this device and the server and waits for the
+ * person to say which version is kept. Until then neither side is touched.
+ */
+export interface HeldFile {
+	path: string;
+	time: number;
+	/**
+	 * How it came about: the file was met on both sides for the first time,
+	 * it changed on both sides, or it changed here while the app had not
+	 * loaded the server's version yet.
+	 */
+	why: "first" | "both" | "unloaded";
+}
+
 export interface StoredState {
 	seq: number;
 	entries: Entry[];
 	conflicts: ConflictNote[];
+	held: HeldFile[];
 }
 
 /** Sync state that survives a restart. Local to the device, never synced. */
@@ -66,6 +82,8 @@ export interface StateStore {
 	deleteEntry(id: string): Promise<void>;
 	addConflict(conflict: ConflictNote): Promise<void>;
 	removeConflict(copy: string): Promise<void>;
+	putHeld(held: HeldFile): Promise<void>;
+	removeHeld(path: string): Promise<void>;
 }
 
 /** A version of a file as the server reports it. */

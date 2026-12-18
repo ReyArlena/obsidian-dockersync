@@ -29,6 +29,8 @@ export interface ConfigSource {
 	ownPluginId: string;
 	/** Finds out whether a path on this device is a symbolic link that is not synced. */
 	skipLink(path: string): Promise<boolean>;
+	/** Told about every settings file that is written here, by its synced path. */
+	wrote?(path: string, stat: FileStat): void;
 }
 
 function parentOf(path: string): string {
@@ -156,7 +158,7 @@ export class ObsidianFs implements VaultFs {
 
 		try {
 			for (const file of (await adapter.list(dir)).files) await consider(file);
-			for (const folder of configFolders(choice)) await walk(`${dir}/${folder}`, 0);
+			for (const folder of configFolders(choice, config.ownPluginId)) await walk(`${dir}/${folder}`, 0);
 		} catch {
 			// A folder that cannot be read is looked at again next time.
 		}
@@ -182,7 +184,11 @@ export class ObsidianFs implements VaultFs {
 	async write(path: string, data: Bytes, mtime?: number): Promise<FileStat> {
 		const local = this.local(path);
 		const { vault } = this.app;
-		const options = mtime !== undefined && mtime > 0 ? { mtime } : undefined;
+		// A settings file gets the time it is written at, not the time it had on
+		// the device it comes from: Obsidian only loads one again that is newer
+		// than what it has.
+		const settings = path.startsWith(CONFIG_PREFIX);
+		const options = !settings && mtime !== undefined && mtime > 0 ? { mtime } : undefined;
 		const file = vault.getFileByPath(local);
 		if (file) {
 			await vault.modifyBinary(file, buffer(data), options);
@@ -203,6 +209,7 @@ export class ObsidianFs implements VaultFs {
 		if (!stat) throw new Error(`${path} could not be written`);
 		this.mark(local, { mtime: stat.mtime });
 		this.updateConfig(path, stat);
+		if (settings) this.config?.wrote?.(path, stat);
 		return stat;
 	}
 

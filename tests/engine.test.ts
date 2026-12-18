@@ -544,76 +544,192 @@ describe("safety", () => {
 		expect(a.copies()).toEqual([]);
 	});
 
-	test("a settings file changed on two devices leaves no second file behind", async () => {
-		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', "note.md": "one\n" });
-		a.fs.put(".obsidian/app.json", '{"a":2}');
-		b.fs.put(".obsidian/app.json", '{"a":3}');
+	test("a settings file changed on two devices is held until the person decides", async () => {
+		const app = ".obsidian/app.json";
+		const { world, a, b } = await pair({ [app]: '{"a":1}', "note.md": "one\n" });
+		a.fs.put(app, '{"a":2}');
+		b.fs.put(app, '{"a":3}');
 		await a.syncClean();
 		const report = await b.syncClean();
-		expect(report).toMatchObject({ replaced: [".obsidian/app.json"], conflicts: [], changed: [".obsidian/app.json"] });
+		expect(report).toMatchObject({ held: [app], conflicts: [], changed: [], pushed: 0 });
+		expect(b.engine.heldFiles).toMatchObject([{ path: app, why: "both" }]);
+		// Neither side is touched, however often the devices sync.
 		await world.settle();
-		expect(b.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":2}', "note.md": "one\n" });
-		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
-		// This device's version is not lost.
-		expect(b.stashed).toEqual({ ".obsidian/app.json": '{"a":3}' });
-		expect(b.engine.conflicts).toEqual([]);
+		expect(a.fs.text(app)).toBe('{"a":2}');
+		expect(b.fs.text(app)).toBe('{"a":3}');
+		expect(b.copies()).toEqual([]);
+		expect(b.stashed).toEqual({});
+		expect(new TextDecoder().decode((await b.engine.theirs(app))!)).toBe('{"a":2}');
 
-		// The same when a device joins with settings of its own.
-		const c = await world.device("Tablet");
-		c.fs.put(".obsidian/app.json", '{"a":9}');
+		// It is still held after a restart, and other files sync meanwhile.
+		await b.restart();
+		expect(b.held()).toEqual([app]);
+		b.fs.put("note.md", "two\n");
 		await world.settle();
-		expect(c.fs.snapshot()).toEqual(a.fs.snapshot());
-		expect(c.stashed).toEqual({ ".obsidian/app.json": '{"a":9}' });
+		expect(a.fs.text("note.md")).toBe("two\n");
+
+		// The server moves on: the decision is then about its newest version.
+		a.fs.put(app, '{"a":4}');
+		await world.settle();
+		expect(b.fs.text(app)).toBe('{"a":3}');
+		expect(new TextDecoder().decode((await b.engine.theirs(app))!)).toBe('{"a":4}');
+
+		await b.engine.resolveHeld(app, "theirs");
+		expect(b.held()).toEqual([]);
+		expect(b.fs.text(app)).toBe('{"a":4}');
+		expect(b.stashed).toEqual({ [app]: '{"a":3}' });
+		const after = await b.syncClean();
+		expect(after.pushed).toBe(0);
+		await world.settle();
+		expect(a.fs.text(app)).toBe('{"a":4}');
 	});
 
-	test("this device's settings are kept where the person chose that", async () => {
-		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', ".obsidian/hotkeys.json": "{}" });
-		// A device that joins with settings of its own, and wants to keep them.
-		const c = await world.device("Tablet");
-		c.fs.put(".obsidian/app.json", '{"a":9}');
-		c.fs.put(".obsidian/hotkeys.json", '{"k":1}');
-		c.keepMine = (path) => path === ".obsidian/app.json";
-		const report = await c.syncClean();
-		expect(report.replaced).toEqual([".obsidian/hotkeys.json"]);
-		expect(report.sent).toEqual([".obsidian/app.json"]);
-		// Only what was written on this device counts as changed on it.
-		expect(report.changed).toEqual([".obsidian/hotkeys.json"]);
-		await world.settle();
-		// The chosen file went to the others, the other one came from the server as usual.
-		expect(a.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":9}', ".obsidian/hotkeys.json": "{}" });
-		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
-		expect(c.fs.snapshot()).toEqual(a.fs.snapshot());
-		expect(c.stashed).toEqual({ ".obsidian/hotkeys.json": '{"k":1}' });
-
-		// The same for a file this device already synced, changed on two devices.
-		a.fs.put(".obsidian/app.json", '{"a":10}');
-		c.fs.put(".obsidian/app.json", '{"a":11}');
+	test("this device's version of a held file is sent when the person chooses it", async () => {
+		const app = ".obsidian/app.json";
+		const { world, a, b } = await pair({ [app]: '{"a":1}' });
+		a.fs.put(app, '{"a":2}');
+		b.fs.put(app, '{"a":3}');
 		await a.syncClean();
+		await b.syncClean();
+		await b.engine.resolveHeld(app, "mine");
+		const report = await b.syncClean();
+		expect(report.sent).toEqual([app]);
 		await world.settle();
-		expect(a.fs.text(".obsidian/app.json")).toBe('{"a":11}');
-		expect(b.fs.text(".obsidian/app.json")).toBe('{"a":11}');
-		expect(Object.keys(c.stashed)).toEqual([".obsidian/hotkeys.json"]);
+		expect(a.fs.text(app)).toBe('{"a":3}');
+		expect(b.fs.text(app)).toBe('{"a":3}');
+		expect(b.held()).toEqual([]);
+		expect(a.held()).toEqual([]);
+
+		// If the server moved on before the choice arrived, the file is held again.
+		a.fs.put(app, '{"a":5}');
+		b.fs.put(app, '{"a":6}');
+		await a.syncClean();
+		await b.syncClean();
+		a.fs.put(app, '{"a":7}');
+		await a.syncClean();
+		await b.engine.resolveHeld(app, "mine");
+		await b.syncClean();
+		expect(b.held()).toEqual([app]);
+		expect(a.fs.text(app)).toBe('{"a":7}');
+		expect(b.fs.text(app)).toBe('{"a":6}');
+	});
+
+	test("a held file can be decided with a merged version", async () => {
+		const app = ".obsidian/app.json";
+		const { world, a, b } = await pair({ [app]: '{"a":1}' });
+		a.fs.put(app, '{"a":2}');
+		b.fs.put(app, '{"a":3}');
+		await a.syncClean();
+		await b.syncClean();
+		await b.engine.resolveHeld(app, "mine", new TextEncoder().encode('{"a":23}'));
+		expect(b.stashed).toEqual({ [app]: '{"a":3}' });
+		await world.settle();
+		expect(a.fs.text(app)).toBe('{"a":23}');
+		expect(b.fs.text(app)).toBe('{"a":23}');
+		expect(b.held()).toEqual([]);
+	});
+
+	test("a device that joins with settings of its own keeps them until the person decides", async () => {
+		const app = ".obsidian/app.json";
+		const { world, a } = await pair({ [app]: '{"a":1}', ".obsidian/hotkeys.json": "{}" });
+		const c = await world.device("Tablet");
+		c.fs.put(app, '{"a":9}');
+		c.fs.put(".obsidian/hotkeys.json", "{}");
+		const report = await c.syncClean();
+		expect(report.held).toEqual([app]);
+		// Only what was written on this device counts as changed on it.
+		expect(report.changed).toEqual([]);
+		expect(c.engine.heldFiles).toMatchObject([{ path: app, why: "first" }]);
+		await world.settle();
+		expect(a.fs.text(app)).toBe('{"a":1}');
+		expect(c.fs.text(app)).toBe('{"a":9}');
+
+		await c.engine.resolveHeld(app, "mine");
+		await world.settle();
+		expect(a.fs.text(app)).toBe('{"a":9}');
+		expect(c.held()).toEqual([]);
+	});
+
+	test("a held file needs no decision once both sides are the same", async () => {
+		const app = ".obsidian/app.json";
+		const { world, a, b } = await pair({ [app]: '{"a":1}' });
+		a.fs.put(app, '{"a":2}');
+		b.fs.put(app, '{"a":3}');
+		await a.syncClean();
+		await b.syncClean();
+		expect(b.held()).toEqual([app]);
+		// Changed by hand to what the server has.
+		b.fs.put(app, '{"a":2}');
+		await world.settle();
+		expect(b.held()).toEqual([]);
+		// Or the other device arrives at what this one has.
+		a.fs.put(app, '{"a":4}');
+		b.fs.put(app, '{"a":5}');
+		await a.syncClean();
+		await b.syncClean();
+		expect(b.held()).toEqual([app]);
+		a.fs.put(app, '{"a":5}');
+		await world.settle();
+		expect(b.held()).toEqual([]);
+		expect(a.fs.text(app)).toBe('{"a":5}');
+	});
+
+	test("a held file that is deleted on the server goes away with the server's version", async () => {
+		const snippet = ".obsidian/snippets/look.css";
+		const { world, a, b } = await pair({ [snippet]: "a {}\n", "note.md": "one\n" });
+		a.fs.put(snippet, "a { color: red }\n");
+		b.fs.put(snippet, "a { color: blue }\n");
+		await a.syncClean();
+		await b.syncClean();
+		expect(b.held()).toEqual([snippet]);
+		a.fs.delete(snippet);
+		await world.settle();
+		expect(b.fs.text(snippet)).toBe("a { color: blue }\n");
+		expect(await b.engine.theirs(snippet)).toBeNull();
+		await b.engine.resolveHeld(snippet, "theirs");
+		await world.settle();
+		expect(b.fs.text(snippet)).toBeUndefined();
+		expect(a.fs.text(snippet)).toBeUndefined();
+		expect(b.held()).toEqual([]);
+	});
+
+	test("a change that may not be meant is held instead of sent", async () => {
+		const settings = ".obsidian/plugins/dataview/data.json";
+		const { world, a, b } = await pair({ [settings]: '{"v":1}' });
+		a.fs.put(settings, '{"v":2}');
+		await world.settle();
+		// The plugin on the phone had not loaded that yet and writes what it has in memory.
+		b.holdEdit = (path) => path === settings;
+		b.fs.put(settings, '{"v":1}');
+		const report = await b.syncClean();
+		expect(report).toMatchObject({ held: [settings], pushed: 0 });
+		expect(b.engine.heldFiles).toMatchObject([{ path: settings, why: "unloaded" }]);
+		await world.settle();
+		expect(a.fs.text(settings)).toBe('{"v":2}');
+		await b.engine.resolveHeld(settings, "theirs");
+		expect(b.fs.text(settings)).toBe('{"v":2}');
+		b.holdEdit = undefined;
+		await world.settle();
+		expect(a.fs.text(settings)).toBe('{"v":2}');
 	});
 
 	test("files that are forgotten are met again as if for the first time", async () => {
-		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', "note.md": "one\n" });
-		// Settings sync was off on the phone for a while, and both sides moved on.
-		b.isExcluded = (path) => path.startsWith(".obsidian/");
+		const { a, b } = await pair({ ".obsidian/app.json": '{"a":1}', "note.md": "one\n" });
 		a.fs.put(".obsidian/app.json", '{"a":2}');
 		b.fs.put(".obsidian/app.json", '{"a":3}');
-		await world.settle();
-		expect(b.fs.text(".obsidian/app.json")).toBe('{"a":3}');
+		await a.syncClean();
+		await b.syncClean();
+		expect(b.held()).toEqual([".obsidian/app.json"]);
 
-		// Switched on again: the server's wins, as for a device that joins.
-		b.isExcluded = undefined;
+		// Forgetting a file also ends its wait for a decision.
 		expect(await b.engine.forget((path) => path.startsWith(".obsidian/"))).toBe(1);
+		expect(b.held()).toEqual([]);
 		await b.engine.pullEverythingAgain();
 		const report = await b.syncClean();
-		expect(report.replaced).toEqual([".obsidian/app.json"]);
-		await world.settle();
-		expect(b.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":2}', "note.md": "one\n" });
-		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
-		expect(b.stashed).toEqual({ ".obsidian/app.json": '{"a":3}' });
+		expect(report.held).toEqual([".obsidian/app.json"]);
+		expect(b.engine.heldFiles).toMatchObject([{ why: "first" }]);
+		expect(b.fs.text(".obsidian/app.json")).toBe('{"a":3}');
+		expect(a.fs.text(".obsidian/app.json")).toBe('{"a":2}');
 	});
 
 	test("the settings of a plugin that is removed stay on the server", async () => {
@@ -629,13 +745,17 @@ describe("safety", () => {
 		expect(a.fs.text(settings)).toBe('{"real":true}');
 		expect(b.fs.text(settings)).toBeUndefined();
 
-		// Installed again, it starts with settings of its own. The server's are taken.
+		// Installed again, it starts with settings it made up. The server's are taken without asking.
 		b.fs.put(settings, '{"default":true}');
+		b.takeTheirs = (path) => path === settings;
 		await b.engine.pullEverythingAgain();
+		const again = await b.syncClean();
+		expect(again).toMatchObject({ held: [], changed: [settings] });
 		await world.settle();
 		expect(b.fs.text(settings)).toBe('{"real":true}');
 		expect(a.fs.text(settings)).toBe('{"real":true}');
 		expect(b.stashed).toEqual({ [settings]: '{"default":true}' });
+		b.takeTheirs = undefined;
 
 		// Removed and installed again without settings: they come back from the server.
 		b.fs.delete(settings);
@@ -643,6 +763,21 @@ describe("safety", () => {
 		await b.engine.pullEverythingAgain();
 		await world.settle();
 		expect(b.fs.text(settings)).toBe('{"real":true}');
+	});
+
+	test("the server's version is taken without asking where that is wanted", async () => {
+		const settings = ".obsidian/plugins/dataview/data.json";
+		const { world, a, b } = await pair({ [settings]: '{"v":1}' });
+		a.fs.put(settings, '{"v":2}');
+		b.fs.put(settings, '{"v":3}');
+		b.takeTheirs = (path) => path === settings;
+		await a.syncClean();
+		const report = await b.syncClean();
+		expect(report).toMatchObject({ held: [], pushed: 0, changed: [settings] });
+		await world.settle();
+		expect(b.fs.text(settings)).toBe('{"v":2}');
+		expect(a.fs.text(settings)).toBe('{"v":2}');
+		expect(b.stashed).toEqual({ [settings]: '{"v":3}' });
 	});
 
 	test("the report names what changed on this device", async () => {

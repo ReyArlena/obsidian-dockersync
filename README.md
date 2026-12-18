@@ -13,8 +13,7 @@ Work in progress. There is no release yet.
 
 The plugin needs the [Docker Sync server](https://github.com/ReyArlena/obsidian-dockersync-server)
 running somewhere your devices can reach. The plugin sends your vault to the server address you enter,
-encrypted, and nowhere else. The one other address it can ask is GitHub, for the list of community
-plugins, and only if you switch that on: see [Community plugins](#community-plugins).
+encrypted, and nowhere else.
 
 Your vault is encrypted with a key that is made on your first device. A six-word passphrase, also made
 by the plugin, lets your other devices get that key. Keep the passphrase in a password manager: the
@@ -39,40 +38,57 @@ server cannot recover it for you.
 
 The state of sync is in the status bar, and behind the cloud icon in the ribbon on phones.
 
+## Conflicts
+
+The sync status has a button "View conflicts", with the number of files that wait. It lists every
+note that was kept in two versions and every settings file that differs between this device and the
+server. For each file you choose:
+
+- **Use this device's**: this device's version goes to the server and to your other devices.
+- **Use the server's**: the server's version replaces this device's.
+- **Merge**: both versions are shown next to each other. For each difference you pick this device's
+  lines, the server's or both, edit the result if you want, and save it. It is sent to the server.
+
+A version that is replaced on this device is kept for a week in the `stash` folder inside the plugin's
+folder. The second file of a note goes to the trash once you have chosen.
+
 ## Obsidian's settings
 
 Off by default. In the plugin's settings you choose, for each device, which parts of Obsidian's own
 settings folder are synced: options and hotkeys, themes and snippets, and the settings of community
 plugins. A phone can leave out what only the desktop needs.
 
-- Most settings take effect after a reload. When settings arrive from another device you are asked.
+- No settings file is replaced without you. Where this device's settings differ from the server's
+  when you switch a part on, or a settings file is changed on two devices at once, neither side is
+  touched: the file waits under [View conflicts](#conflicts) until you choose.
+- Obsidian picks up most settings by itself when they arrive: options, hotkeys, themes, snippets,
+  and the settings of plugins that are made for it. For the rest you are asked to reload Obsidian.
+- A plugin that has not loaded the settings that arrived yet could save its old ones over them. Such
+  a file is not sent: it is listed as a conflict instead.
 - The layout of windows and panes is never synced, and neither are this plugin's own settings.
-- When you switch a part on and this device's settings differ from the server's, you are asked whose
-  to use: the server's, or this device's, which then go to your other devices.
-- After that, a settings file changed on two devices at once becomes the server's. This device's is
-  kept for a week in the `stash` folder inside the plugin's folder. While something is kept there,
-  the plugin's settings show it, with a button that puts it back.
-- The settings of a plugin are synced on the devices that have that plugin. Removing a plugin on one
-  device leaves its settings on the others alone.
+- The exclude list also works for settings files, by their path in the vault: a line
+  `.obsidian/plugins/some-plugin/data.json` keeps the settings of that plugin on this device.
 
 ## Community plugins
 
-Plugins themselves are not synced. With "Sync the list of community plugins" on, each device tells
-the others which community plugins it has, in which version, and whether they are switched on. The
-plugin's settings then list every plugin any of your devices has:
+Plugins themselves are not synced, and this plugin never installs one. Each device tells the others
+which community plugins it has, in which version, and whether they are switched on. The plugin's
+settings list every plugin any of your devices has:
 
-- A plugin another device has gets an Install button. It is installed from the community directory
-  by Obsidian's own installer, in the version the other device has, and switched on. If its settings
-  are synced, it starts with them.
-- A plugin that is not in the community directory, or that only runs on desktop, is listed without a
-  button.
+- A plugin this device does not have gets a button "Show in community plugins". It opens the
+  plugin's page in Obsidian's own browser of community plugins, where you install it. A plugin that
+  is not in Obsidian's directory has no page: install it the way you did on the other device.
 - Which plugins are switched on stays up to each device.
 - The list of a device that is signed out is removed.
 
-For this the plugin reads the list of the community directory from GitHub
-(`raw.githubusercontent.com/obsidianmd/obsidian-releases`), the same list Obsidian itself reads, and
-Obsidian downloads the plugin from its GitHub release. Neither happens while the list is switched
-off. Nothing about you or your vault is sent.
+With "Sync the settings of community plugins" on:
+
+- The settings of a plugin are synced on the devices that have that plugin. Removing a plugin on one
+  device leaves its settings on the others alone.
+- A plugin you install takes its settings from your other devices, without asking. To tell a new
+  plugin from one that was there before, the plugin puts a small file `.dockersync` into the folder
+  of every community plugin. It holds one line of text and is never synced. It is not written into
+  a folder that is a link or holds a Git repository.
 
 ## Sharing a note
 

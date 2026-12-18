@@ -204,6 +204,35 @@ describe.skipIf(!HAVE_SERVER)("sync manager", () => {
 		expect(phone.fs.files.size).toBe(5);
 	});
 
+	test("a settings file that differs is counted as a conflict until it is decided", async () => {
+		const settings = ".obsidian/app.json";
+		const hold: Partial<ManagerOptions> = { live: false, holdOnConflict: (path) => path.startsWith(".obsidian/") };
+		const vault = await newVault();
+		const laptop = await device("Laptop", vault, hold);
+		const synced: number[] = [];
+		const phone = await device("Phone", vault, { ...hold, afterSync: (report) => Promise.resolve(void synced.push(report.pushed)) });
+		laptop.fs.put(settings, '{"a":1}');
+		await laptop.manager.syncNow();
+		await phone.manager.syncNow();
+		laptop.fs.put(settings, '{"a":2}');
+		phone.fs.put(settings, '{"a":3}');
+		await laptop.manager.syncNow();
+		await phone.manager.syncNow();
+		expect(phone.manager.status.conflicts).toBe(1);
+		expect(phone.reports.at(-1)?.held).toEqual([settings]);
+		expect(laptop.fs.text(settings)).toBe('{"a":2}');
+
+		// The decision is made between two syncs, and a sync follows by itself.
+		const before = synced.length;
+		await phone.manager.between(() => phone.manager.engine.resolveHeld(settings, "mine"));
+		expect(phone.manager.status.conflicts).toBe(0);
+		await until(() => synced.length > before, "the sync after the decision");
+		expect(synced.at(-1)).toBe(1);
+		await laptop.manager.syncNow();
+		expect(laptop.fs.text(settings)).toBe('{"a":3}');
+		expect(laptop.manager.status.conflicts).toBe(0);
+	});
+
 	test("state survives a restart of the app", async () => {
 		const vault = await newVault();
 		const laptop = await device("Laptop", vault, { live: false });

@@ -27,19 +27,20 @@ All notable changes to Docker Sync are documented here. The format follows
 - Version history of a file, with what changed since and a way to restore.
 - Deleted files that can be brought back, and a setting for how long the
   server keeps history.
-- A page to review a conflict: what differs, and keep this device's version,
-  the other one, or both.
+- A list of conflicts behind "View conflicts" in the sync status: every note
+  that was kept in two versions and every settings file that differs. For
+  each, keep this device's version, the server's, or merge the two.
+- A merge tool: both versions next to each other, a choice per difference,
+  and a result that can be edited before it is sent to the server.
 - Sync of Obsidian's own settings, chosen per device in three parts: options
   and hotkeys, themes and snippets, and the settings of community plugins.
-  A reload is offered when settings arrive from another device.
-- Switching a part of the settings on asks whose settings to use where this
-  device and the server differ.
-- Settings files that the server's replaced are shown in the settings while
-  they are kept, and can be put back from there.
-- A list of the community plugins of every device, with a button that
-  installs a plugin another device has from the community directory. The
-  plugins themselves are not synced, and neither is which of them are
-  switched on.
+  A settings file that differs waits for a decision, and a reload is asked
+  for only where Obsidian does not pick the settings up by itself.
+- A list of the community plugins of every device, with a button that opens
+  a plugin's page in Obsidian's community plugins. The plugins themselves
+  are not synced or installed, and neither is which of them are switched on.
+- A plugin installed on a device takes its settings from the other devices.
+- The exclude list applies to settings files too.
 - Sharing: a note can be published as a web page for anyone with the link.
   The page follows the note when it changes, links between shared notes
   work, and the link is kept in a property of the note.

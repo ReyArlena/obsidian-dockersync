@@ -56,11 +56,13 @@ test("only the chosen categories are synced on a device", () => {
 	expect(synced(".obsidian/snippets/wide.css")).toBe(false);
 	expect(synced(".obsidian/workspace.json")).toBe(false);
 	expect(synced("Notes/app.json")).toBe(false);
-	expect(configFolders(choice)).toEqual(["plugins"]);
-	expect(configFolders({ core: true, appearance: false, "plugin-settings": false, "plugin-list": false })).toEqual([]);
-	expect(configFolders({ core: false, appearance: true, "plugin-settings": false, "plugin-list": true })).toEqual([
+	expect(configFolders(choice, "dockersync")).toEqual(["plugins"]);
+	expect(configFolders({ core: true, appearance: false, "plugin-settings": false, "plugin-list": false }, "dockersync")).toEqual([]);
+	// The lists alone are found without going through the folder of every plugin.
+	expect(configFolders({ core: false, appearance: true, "plugin-settings": false, "plugin-list": true }, "dockersync")).toEqual([
 		"themes",
 		"snippets",
-		"plugins",
+		"plugins/dockersync/devices",
 	]);
+	expect(configFolders({ core: false, appearance: false, "plugin-settings": true, "plugin-list": true }, "dockersync")).toEqual(["plugins"]);
 });

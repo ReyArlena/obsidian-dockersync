@@ -91,7 +91,8 @@ export function summarise(plugin: DockerSyncPlugin): Summary {
 	}
 	if (status.conflicts > 0) {
 		const text = count(status.conflicts, "conflict", "conflicts");
-		return { icon: "git-compare", short: text, long: `Synced. ${text}: both versions were kept.`, attention: true };
+		const wait = status.conflicts === 1 ? "waits" : "wait";
+		return { icon: "git-compare", short: text, long: `Synced. ${text} ${wait} for your decision.`, attention: true };
 	}
 	if (status.lastSync === null) return { icon: "cloud", short: "Waiting to sync", long: "Waiting for the first sync.", attention: false };
 	return { icon: "check", short: "Synced", long: `Synced ${ago(status.lastSync)}.`, attention: false };

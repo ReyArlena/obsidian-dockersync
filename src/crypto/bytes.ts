@@ -67,3 +67,7 @@ export function toBytes(data: ArrayBuffer | ArrayBufferView): Bytes {
 export function newId(): string {
 	return toHex(randomBytes(16));
 }
+
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}

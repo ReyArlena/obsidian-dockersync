@@ -5,6 +5,7 @@ import { Bytes, fromUtf8, toHex, utf8 } from "../../src/crypto/bytes";
 import {
 	ChangesPage,
 	ConflictNote,
+	HeldFile,
 	Entry,
 	FileStat,
 	PushChange,
@@ -131,7 +132,7 @@ export class MemoryFs implements VaultFs {
 }
 
 export class MemoryStore implements StateStore {
-	state: StoredState = { seq: 0, entries: [], conflicts: [] };
+	state: StoredState = { seq: 0, entries: [], conflicts: [], held: [] };
 
 	load(): Promise<StoredState> {
 		return Promise.resolve(structuredClone(this.state));
@@ -160,6 +161,17 @@ export class MemoryStore implements StateStore {
 
 	removeConflict(copy: string): Promise<void> {
 		this.state.conflicts = this.state.conflicts.filter((note) => note.copy !== copy);
+		return Promise.resolve();
+	}
+
+	putHeld(held: HeldFile): Promise<void> {
+		this.state.held = this.state.held.filter((other) => other.path !== held.path);
+		this.state.held.push(held);
+		return Promise.resolve();
+	}
+
+	removeHeld(path: string): Promise<void> {
+		this.state.held = this.state.held.filter((held) => held.path !== path);
 		return Promise.resolve();
 	}
 }

@@ -68,10 +68,12 @@ export function settingsOwner(relative: string): string | null {
 }
 
 /** The folders of the settings folder that have to be looked through for the chosen categories. */
-export function configFolders(choice: ConfigChoice): string[] {
+export function configFolders(choice: ConfigChoice, ownPluginId: string): string[] {
 	const folders: string[] = [];
 	if (choice.appearance) folders.push("themes", "snippets");
-	if (choice["plugin-settings"] || choice["plugin-list"]) folders.push("plugins");
+	if (choice["plugin-settings"]) folders.push("plugins");
+	// The lists alone are in one small folder: no need to go through every plugin's.
+	else if (choice["plugin-list"]) folders.push(`plugins/${ownPluginId}/${LISTS_FOLDER}`);
 	return folders;
 }
 

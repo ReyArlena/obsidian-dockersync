@@ -8,6 +8,8 @@ main.js
 # What the plugin writes when it runs from this folder
 data.json
 stash/
+devices/
+.dockersync
 
 # Local configuration
 .env

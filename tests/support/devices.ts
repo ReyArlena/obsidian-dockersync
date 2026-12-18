@@ -15,7 +15,8 @@ export class Device {
 	maxFileSize: number | undefined;
 	readonly stashed: Record<string, string> = {};
 	mayWrite: ((path: string) => boolean) | undefined;
-	keepMine: ((path: string) => boolean) | undefined;
+	holdEdit: ((path: string) => boolean) | undefined;
+	takeTheirs: ((path: string) => boolean) | undefined;
 	forgetWhenMissing: ((path: string) => boolean) | undefined;
 
 	constructor(
@@ -38,8 +39,9 @@ export class Device {
 			isExcluded: (path) => this.isExcluded?.(path) ?? false,
 			maxFileSize: () => this.maxFileSize,
 			mayWrite: (path) => Promise.resolve(this.mayWrite?.(path) ?? true),
-			replaceOnConflict: (path) => path.startsWith(".obsidian/"),
-			keepMine: (path) => this.keepMine?.(path) ?? false,
+			holdOnConflict: (path) => path.startsWith(".obsidian/"),
+			holdEdit: (path) => Promise.resolve(this.holdEdit?.(path) ?? false),
+			takeTheirs: (path) => this.takeTheirs?.(path) ?? false,
 			forgetWhenMissing: (path) => this.forgetWhenMissing?.(path) ?? false,
 			stash: (path, data) => {
 				this.stashed[path] = new TextDecoder().decode(data);
@@ -59,6 +61,11 @@ export class Device {
 		const report = await this.sync(options);
 		if (report.errors.length > 0) throw new Error(`${this.name}: ${report.errors.join("; ")}`);
 		return report;
+	}
+
+	/** Paths of the files that wait for a decision on this device. */
+	held(): string[] {
+		return this.engine.heldFiles.map((held) => held.path);
 	}
 
 	/** Paths of the conflict copies on this device. */

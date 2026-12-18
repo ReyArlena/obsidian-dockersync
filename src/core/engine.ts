@@ -4,7 +4,7 @@
 // The server never merges: it accepts a push only if it is based on the
 // version the server has. Everything else is settled here.
 
-import { Bytes, fromUtf8, newId, utf8 } from "../crypto/bytes";
+import { Bytes, fromUtf8, newId, sameBytes, utf8 } from "../crypto/bytes";
 import { Meta, normalisePath, VaultKeys } from "../crypto/format";
 import { mergeText } from "./merge";
 import { conflictPath, isMergeable, restoredPath } from "./paths";
@@ -12,6 +12,7 @@ import {
 	ConflictNote,
 	Entry,
 	FileStat,
+	HeldFile,
 	PushChange,
 	PushResult,
 	Remote,
@@ -46,18 +47,26 @@ export interface EngineOptions {
 	mayWrite?: (path: string) => Promise<boolean>;
 	/**
 	 * Files for which a conflict does not leave a second file next to the
-	 * first: the server's version replaces this device's, which goes to the
-	 * stash. For settings files, where a stray copy would confuse the app.
+	 * first, and is not merged: the file is held. This device's version stays
+	 * as it is and is not sent, the server's is not taken, until the person
+	 * decides with `resolveHeld`. For settings files, where a stray copy would
+	 * confuse the app and a merge by lines could break the file.
 	 */
-	replaceOnConflict?: (path: string) => boolean;
+	holdOnConflict?: (path: string) => boolean;
+	/**
+	 * Asked for a file that changed on this device only. True holds the file
+	 * instead of sending it. For a change that may not be meant: one written
+	 * by an app that had not loaded the version from the server yet.
+	 */
+	holdEdit?: (path: string) => Promise<boolean>;
+	/**
+	 * Files for which the server's version replaces this device's where the
+	 * two differ, without asking. For a file that is known to hold nothing of
+	 * worth, such as the settings a plugin made up when it was installed.
+	 */
+	takeTheirs?: (path: string) => boolean;
 	/** Keeps a copy of a file that is about to be replaced, in case that was wrong. */
 	stash?: (path: string, data: Bytes) => Promise<void>;
-	/**
-	 * Files for which this device's version is kept where it differs from the
-	 * server's, and sent to the server as the newer one. For when the person
-	 * chose that, instead of the usual way of settling a conflict.
-	 */
-	keepMine?: (path: string) => boolean;
 	/**
 	 * Files whose disappearance from this device is not a deletion: the file
 	 * is forgotten here and stays on the server. For files that go away with
@@ -87,8 +96,8 @@ export interface SyncReport {
 	pushed: number;
 	/** Conflicts settled by keeping both versions. */
 	conflicts: ConflictNote[];
-	/** Files where the server's version replaced this device's, which went to the stash. */
-	replaced: string[];
+	/** Files that are held from now on: they differ and wait for a decision. */
+	held: string[];
 	/** Paths on this device that changes from the server wrote to or removed. */
 	changed: string[];
 	/** Paths of files whose new content or name this device sent to the server. */
@@ -120,10 +129,6 @@ interface Prepared {
 
 const CLEAN: LocalStatus = { kind: "clean" };
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-	return a.length === b.length && a.every((byte, i) => byte === b[i]);
-}
-
 function decode(data: Uint8Array): string | null {
 	try {
 		return fromUtf8(data);
@@ -150,6 +155,7 @@ export class SyncEngine {
 	private where = new Map<string, string>();
 	private seq = 0;
 	private conflictNotes: ConflictNote[] = [];
+	private held = new Map<string, HeldFile>();
 	/** Renames reported from outside since the last scan. */
 	private renames: [string, string][] = [];
 	private warned = new Set<string>();
@@ -168,6 +174,7 @@ export class SyncEngine {
 		const state = await options.store.load();
 		engine.seq = state.seq;
 		engine.conflictNotes = [...state.conflicts];
+		for (const held of state.held) engine.held.set(held.path, held);
 		for (const entry of state.entries) {
 			engine.entries.set(entry.id, entry);
 			engine.where.set(entry.at ?? entry.path, entry.id);
@@ -177,6 +184,11 @@ export class SyncEngine {
 
 	get conflicts(): readonly ConflictNote[] {
 		return this.conflictNotes;
+	}
+
+	/** The files that wait for the person to say which version is kept. */
+	get heldFiles(): readonly HeldFile[] {
+		return [...this.held.values()].sort((a, b) => (a.path < b.path ? -1 : 1));
 	}
 
 	get fileCount(): number {
@@ -235,9 +247,77 @@ export class SyncEngine {
 		for (const entry of [...this.entries.values()]) {
 			if (!matches(entry.path) && !matches(entry.at ?? entry.path)) continue;
 			await this.dropEntry(entry);
+			await this.release(entry.at ?? entry.path);
 			forgotten++;
 		}
 		return forgotten;
+	}
+
+	/**
+	 * What the server has for a held file, or null if the file is deleted
+	 * there. The entry of a held file always follows the server's version.
+	 */
+	async theirs(path: string): Promise<Bytes | null> {
+		const entry = this.entryAt(path);
+		return entry?.blob ? this.fetch(entry) : null;
+	}
+
+	/**
+	 * Decides a held file. With "mine" this device's version, or `merged` if
+	 * given, is sent at the next sync. With "theirs" the server's version
+	 * replaces this device's, which goes to the stash. Not while a sync is
+	 * running.
+	 */
+	async resolveHeld(path: string, side: "mine" | "theirs", merged?: Bytes): Promise<void> {
+		const entry = this.entryAt(path);
+		const stat = await this.fs.stat(path);
+		const mine = stat ? await this.fs.read(path) : null;
+		if (side === "mine") {
+			if (merged && !(mine && sameBytes(mine, merged))) {
+				if (mine) await this.options.stash?.(path, mine);
+				await this.fs.write(path, merged);
+			}
+			this.log(`${path}: ${merged ? "the merged version" : "this device's version"} was chosen and is sent`);
+		} else if (entry) {
+			if (mine) await this.options.stash?.(path, mine);
+			if (entry.blob) {
+				const written = await this.fs.write(path, await this.fetch(entry));
+				await this.setEntry({ ...entry, mtime: written.mtime, size: written.size });
+			} else {
+				// Deleted on the server.
+				if (stat) await this.fs.remove(path);
+				await this.dropEntry(entry);
+			}
+			this.log(`${path}: the server's version was chosen`);
+		}
+		await this.release(path);
+	}
+
+	private async hold(path: string, why: HeldFile["why"], report: SyncReport): Promise<void> {
+		if (this.held.has(path)) return;
+		const held: HeldFile = { path, why, time: this.now() };
+		this.held.set(path, held);
+		await this.store.putHeld(held);
+		report.held.push(path);
+		this.log(`${path} differs between this device and the server and waits for a decision`);
+	}
+
+	private async release(path: string): Promise<void> {
+		if (!this.held.delete(path)) return;
+		await this.store.removeHeld(path);
+	}
+
+	/** Lets go of held files that need no decision any more: gone, or the same on both sides. */
+	private async pruneHeld(): Promise<void> {
+		for (const held of [...this.held.values()]) {
+			const entry = this.entryAt(held.path);
+			if (!entry) {
+				await this.release(held.path);
+				continue;
+			}
+			const stat = await this.fs.stat(held.path);
+			if (stat && (await this.matches(entry, stat))) await this.release(held.path);
+		}
 	}
 
 	/** Every synced file this device knows. */
@@ -298,7 +378,7 @@ export class SyncEngine {
 	}
 
 	private async run(options: SyncOptions): Promise<SyncReport> {
-		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], replaced: [], changed: [], sent: [], errors: [], heldDeletes: 0 };
+		const report: SyncReport = { pulled: 0, pushed: 0, conflicts: [], held: [], changed: [], sent: [], errors: [], heldDeletes: 0 };
 		for (let round = 1; round <= MAX_ROUNDS; round++) {
 			this.options.onProgress?.({ phase: "scanning", done: 0, total: 0 });
 			let scan = await this.scan();
@@ -306,6 +386,7 @@ export class SyncEngine {
 			const again = await this.push(scan, options, report);
 			if (!again) {
 				await this.pruneConflicts();
+				await this.pruneHeld();
 				return report;
 			}
 		}
@@ -529,12 +610,6 @@ export class SyncEngine {
 
 	/** Saves this device's version of a file next to it and notes the conflict. */
 	private async keepCopy(path: string, mine: Bytes, scan: Scan, report: SyncReport): Promise<void> {
-		if (this.options.replaceOnConflict?.(path)) {
-			await this.options.stash?.(path, mine);
-			report.replaced.push(path);
-			this.log(`conflict in ${path}: the server's version was taken, this device's is in the stash`);
-			return;
-		}
 		const copy = await this.freePath(path);
 		await this.fs.write(copy, mine);
 		scan.untracked.add(copy);
@@ -640,7 +715,9 @@ export class SyncEngine {
 
 		const stat = await this.fs.stat(target);
 		if (!stat) throw new Error(`${target} disappeared while it was being synced`);
-		if (pathChanged || contentChanged || status.kind === "missing") report.changed.push(target);
+		// A held file was not written to, whatever the server has now.
+		const untouched = dirty && this.held.has(target);
+		if ((pathChanged || contentChanged || status.kind === "missing") && !untouched) report.changed.push(target);
 		await this.setEntry({
 			id: record.id,
 			path: meta.path,
@@ -702,14 +779,21 @@ export class SyncEngine {
 				scan.status.set(record.id, { kind: "modified" });
 				return false;
 			};
-			if (mine.length > 0 && this.options.keepMine?.(path)) {
-				this.log(`${path} differs from the server's: this device's is kept and sent`);
-				return edit();
-			}
 			const theirs = await this.fetch(record);
 			// Theirs is empty: treat this device's file as an edit of it.
 			if (theirs.length === 0 && mine.length > 0) return edit();
-			if (mine.length > 0) await this.keepCopy(path, mine, scan, report);
+			if (mine.length > 0) {
+				if (this.options.takeTheirs?.(path)) {
+					await this.options.stash?.(path, mine);
+					this.log(`${path} differs from the server's, which was taken`);
+				} else if (this.options.holdOnConflict?.(path)) {
+					// The entry follows the server's version, and the file counts as changed here.
+					await this.hold(path, "first", report);
+					return edit();
+				} else {
+					await this.keepCopy(path, mine, scan, report);
+				}
+			}
 			await clean(await this.fs.write(path, theirs, meta.mtime));
 			return true;
 		}
@@ -732,8 +816,15 @@ export class SyncEngine {
 	): Promise<boolean> {
 		const mine = await this.fs.read(path);
 		if ((await this.keys.contentTag(mine)) === meta.tag) return false;
-		if (this.options.keepMine?.(path)) {
-			this.log(`${path} changed on two devices: this device's is kept and sent`);
+		if (this.held.has(path)) return true;
+		if (this.options.takeTheirs?.(path)) {
+			await this.options.stash?.(path, mine);
+			await this.fs.write(path, await this.fetch(record), meta.mtime);
+			this.log(`${path} changed on two devices: the server's was taken`);
+			return false;
+		}
+		if (this.options.holdOnConflict?.(path)) {
+			await this.hold(path, "both", report);
 			return true;
 		}
 		const theirs = await this.fetch(record);
@@ -782,9 +873,16 @@ export class SyncEngine {
 	private async push(scan: Scan, options: SyncOptions, report: SyncReport): Promise<boolean> {
 		let deletions: Entry[] = [];
 		const writes: { entry: Entry | null; path: string }[] = [];
-		for (const entry of this.entries.values()) {
+		for (const entry of [...this.entries.values()]) {
 			const status = scan.status.get(entry.id);
-			if (!status || status.kind === "clean" || this.excluded(entry.at ?? entry.path)) continue;
+			const here = entry.at ?? entry.path;
+			if (!status || status.kind === "clean" || this.excluded(here)) continue;
+			// Held files stay as they are on both sides.
+			if (this.held.has(here)) continue;
+			if (status.kind === "modified" && (await this.options.holdEdit?.(here))) {
+				await this.hold(here, "unloaded", report);
+				continue;
+			}
 			if (status.kind === "missing") deletions.push(entry);
 			else writes.push({ entry, path: status.kind === "moved" ? status.to : entry.path });
 		}

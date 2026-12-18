@@ -3,32 +3,29 @@
 // This device's plugins are read from the plugin folder. They go into a
 // list file of this device's own, which syncs like a settings file, and the
 // list files of the other devices say what those have. Plugins themselves
-// are never synced: one that is missing here is installed from the
-// community directory, by Obsidian's own installer.
+// are never synced and never installed from here: a plugin another device
+// has is installed by the person, in Obsidian's own browser of community
+// plugins.
+//
+// A plugin that is installed makes up settings of its own. Where the
+// settings of plugins are synced, those must not go to the server in place
+// of the real ones. So every plugin folder that was seen here gets a small
+// marker file. The marker goes away with the folder when the plugin is
+// removed, so a folder without one is a plugin that was just installed, and
+// it takes its settings from the server.
 
-import { Notice, Platform, requestUrl } from "obsidian";
+import { Platform } from "obsidian";
 
-import { CONFIG_PREFIX, LISTS_FOLDER } from "../app/config-files";
+import { CONFIG_PREFIX, LISTS_FOLDER, settingsOwner } from "../app/config-files";
 import { DeviceList, deviceOfList, ListedPlugin, listPath, PluginRow, pluginRows, readList, writeList } from "../app/plugin-list";
 import { fromUtf8, utf8 } from "../crypto/bytes";
 import type DockerSyncPlugin from "../main";
 
-/** The list of the community directory, which is also where Obsidian reads it. */
-const DIRECTORY_URL = "https://raw.githubusercontent.com/obsidianmd/obsidian-releases/HEAD/community-plugins.json";
-const DIRECTORY_MAX_AGE = 10 * 60_000;
-/** After a failure the directory is not asked for again sooner than this. */
-const DIRECTORY_RETRY = 60_000;
 const FOLDERS_KEY = "dockersync-plugin-folders";
-/** How long Obsidian may take to save which plugins are switched on. */
-const SAVE_DELAY = 4000;
-
-/** What Obsidian uses to install and switch on a plugin. Not part of the public API, so any of it may be missing. */
-interface PluginInternals {
-	installPlugin?: (repo: string, version: string, manifest: { id: string; name: string; version: string }) => Promise<boolean>;
-	enablePluginAndSave?: (id: string) => Promise<boolean>;
-}
-
-export type DirectoryState = "unknown" | "loading" | "loaded" | "failed";
+const MARKED_KEY = "dockersync-plugins-marked";
+const MARKER = ".dockersync";
+const MARKER_TEXT =
+	"Docker Sync has seen this plugin on this device. A plugin folder without this file counts as newly installed: where the settings of plugins are synced, its settings are then taken from the server.\n";
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -38,6 +35,10 @@ function same(a: Set<string>, b: Set<string>): boolean {
 	return a.size === b.size && [...a].every((item) => b.has(item));
 }
 
+function settingsPath(folder: string): string {
+	return `${CONFIG_PREFIX}plugins/${folder}/data.json`;
+}
+
 export class PluginLists {
 	/** The community plugins of this device, without this plugin. */
 	here: ListedPlugin[] = [];
@@ -45,24 +46,23 @@ export class PluginLists {
 	others: DeviceList[] = [];
 	/** Goes up whenever something that is shown changed. */
 	revision = 0;
-	directoryState: DirectoryState = "unknown";
 
-	/** Folders in the plugin folder that hold an installed plugin. */
-	private folders = new Set<string>();
-	/** Every folder in the plugin folder, to notice cheaply that something changed. */
-	private listing = "";
+	/** Folders in the plugin folder that hold an installed plugin, with the plugin's id. */
+	private folders = new Map<string, string>();
+	/** What the plugin folder looked like at the last look, to notice cheaply that something changed. */
+	private seen = "";
 	private looked = false;
 	/** Plugin folders that went away: their settings files are forgotten at the next sync. */
 	private gone: string[] = [];
-	/** A plugin was installed: its settings may be on the server. */
+	/** A plugin folder appeared: its settings may be on the server. */
 	private arrived = false;
-	private directory = new Map<string, string>();
-	private directoryAt = 0;
-	private directoryTried = 0;
-	private directoryLoad: Promise<void> | null = null;
+	/** Folders of plugins that were just installed and have not taken their settings from the server yet. */
+	private fresh = new Set<string>();
+	/** The fresh folders the sync that is running takes the server's settings for. */
+	private settling = new Set<string>();
+	/** Folders that took their settings from the server since the plugin was loaded. */
+	private settled = new Set<string>();
 	private refreshing: Promise<void> | null = null;
-	/** Ids of the plugins that are being installed. */
-	readonly installing = new Set<string>();
 
 	constructor(private readonly plugin: DockerSyncPlugin) {}
 
@@ -85,14 +85,48 @@ export class PluginLists {
 		return !this.looked || this.folders.has(folder);
 	}
 
+	/** The id of the plugin in a folder of the plugin folder, which is usually the folder's name. */
+	idOf(folder: string): string {
+		return this.folders.get(folder) ?? folder;
+	}
+
 	/** Every plugin any device has, with where it is installed. */
 	rows(): PluginRow[] {
 		return pluginRows(this.here, this.others);
 	}
 
-	/** Whether a plugin is in the community directory. Null while that is not known. */
-	listed(id: string): boolean | null {
-		return this.directoryState === "loaded" ? this.directory.has(id) : null;
+	/** Whether this device can run the plugin at all. */
+	usable(row: PluginRow): boolean {
+		return !(row.desktopOnly && Platform.isMobile);
+	}
+
+	/**
+	 * Opens the plugin's page in Obsidian's own browser of community plugins,
+	 * where it can be installed. An obsidian:// link is handed to the system,
+	 * which gives it back to Obsidian: the vault is named, since without it
+	 * the page opens in whichever vault window was used last.
+	 */
+	openPage(id: string): void {
+		const vault = encodeURIComponent(this.plugin.app.vault.getName());
+		window.open(`obsidian://show-plugin?vault=${vault}&id=${encodeURIComponent(id)}`);
+	}
+
+	/** The folders in the plugin folder, and a text that changes when plugins come, go or are switched. */
+	private async glance(): Promise<{ names: string[]; key: string }> {
+		const adapter = this.plugin.app.vault.adapter;
+		const names = (await adapter.exists(this.dir)) ? (await adapter.list(this.dir)).folders.map((path) => path.slice(path.lastIndexOf("/") + 1)).sort() : [];
+		// Obsidian writes down here which plugins are switched on.
+		const switched = await adapter.stat(`${this.plugin.app.vault.configDir}/community-plugins.json`);
+		return { names, key: `${names.join("\n")}\n${switched?.mtime ?? 0}` };
+	}
+
+	/** Looks whether plugins came, went or were switched, which costs little, and only then at all of it. */
+	async check(): Promise<void> {
+		try {
+			if (!this.looked || (await this.glance()).key !== this.seen) await this.refresh();
+		} catch {
+			// Looked at again next time.
+		}
 	}
 
 	/** Looks at the plugin folder and the lists again. One look runs at a time. */
@@ -104,23 +138,25 @@ export class PluginLists {
 	}
 
 	private async look(): Promise<void> {
-		const adapter = this.plugin.app.vault.adapter;
+		const { plugin } = this;
+		const adapter = plugin.app.vault.adapter;
 		const found: ListedPlugin[] = [];
-		const folders = new Set<string>();
-		let names: string[] = [];
+		const folders = new Map<string, string>();
+		const unmarked: string[] = [];
+		let glance: { names: string[]; key: string };
 		try {
-			if (await adapter.exists(this.dir)) names = (await adapter.list(this.dir)).folders.map((path) => path.slice(path.lastIndexOf("/") + 1));
+			glance = await this.glance();
 		} catch (error) {
-			this.plugin.log.detail(`could not look through the plugin folder: ${describe(error)}`);
+			plugin.log.detail(`could not look through the plugin folder: ${describe(error)}`);
 			return;
 		}
 		const enabled = await this.enabledIds();
 		await Promise.all(
-			names.map(async (folder) => {
+			glance.names.map(async (folder) => {
 				try {
 					const manifest = JSON.parse(await adapter.read(`${this.dir}/${folder}/manifest.json`)) as Record<string, unknown>;
 					if (typeof manifest.id !== "string" || typeof manifest.version !== "string") return;
-					folders.add(folder);
+					folders.set(folder, manifest.id);
 					if (manifest.id === this.ownId) return;
 					found.push({
 						id: manifest.id,
@@ -129,6 +165,7 @@ export class PluginLists {
 						enabled: enabled.has(manifest.id),
 						desktopOnly: manifest.isDesktopOnly === true,
 					});
+					if (!(await adapter.exists(`${this.dir}/${folder}/${MARKER}`)) && (await this.markable(folder))) unmarked.push(folder);
 				} catch {
 					// A folder without a plugin in it.
 				}
@@ -137,20 +174,27 @@ export class PluginLists {
 
 		// What was there when the plugin last ran, so that a plugin removed or
 		// installed while it was not running is noticed too.
-		const before = this.looked ? this.folders : this.storedFolders();
-		if (before && !same(before, folders)) {
-			for (const folder of before) if (!folders.has(folder)) this.gone.push(folder);
-			if ([...folders].some((folder) => !before.has(folder))) this.arrived = true;
+		const names = new Set(folders.keys());
+		const before = this.looked ? new Set(this.folders.keys()) : this.storedFolders();
+		if (before && !same(before, names)) {
+			for (const folder of before) {
+				if (names.has(folder)) continue;
+				this.gone.push(folder);
+				// Installed again later, it is a new plugin once more.
+				this.settled.delete(folder);
+			}
+			if ([...names].some((folder) => !before.has(folder))) this.arrived = true;
 		}
-		if (!before || !same(before, folders)) this.plugin.app.saveLocalStorage(FOLDERS_KEY, [...folders].sort());
-		const moved = this.looked && !same(this.folders, folders);
+		if (!before || !same(before, names)) plugin.app.saveLocalStorage(FOLDERS_KEY, [...names].sort());
+		const moved = this.looked && !same(new Set(this.folders.keys()), names);
 		this.folders = folders;
-		this.listing = [...names].sort().join("\n");
+		this.seen = glance.key;
 		this.looked = true;
+		await this.sortUnmarked(unmarked);
 		if (moved) {
 			// Which settings files are synced follows from which plugins are installed.
-			this.plugin.fs.rescanConfig();
-			this.plugin.manager?.wake();
+			plugin.fs.rescanConfig();
+			plugin.manager?.wake();
 		}
 
 		const text = (plugins: ListedPlugin[]): string => writeList({ device: 0, name: "", plugins });
@@ -159,6 +203,47 @@ export class PluginLists {
 		await this.writeOwn();
 		const others = await this.loadOthers();
 		if (differs || others) this.changed();
+	}
+
+	/**
+	 * Whether a marker may be put into a plugin's folder. Not into a folder
+	 * that is someone's working copy: one that is a link, or kept in Git.
+	 * Such a plugin never counts as newly installed.
+	 */
+	private async markable(folder: string): Promise<boolean> {
+		const path = `${this.dir}/${folder}`;
+		if (await this.plugin.symlinks.probe(path, "folder")) return false;
+		return !(await this.plugin.app.vault.adapter.exists(`${path}/.git`));
+	}
+
+	/**
+	 * Folders without a marker are plugins that were just installed, if the
+	 * settings of plugins are synced: those wait for their settings from the
+	 * server. Otherwise the folders are marked as seen right away, so that
+	 * what is in them counts as the person's own when syncing is switched on.
+	 */
+	private async sortUnmarked(unmarked: string[]): Promise<void> {
+		const { plugin } = this;
+		// On the first run every plugin that is there is one the person already uses.
+		const first = plugin.app.loadLocalStorage(MARKED_KEY) !== true;
+		const wait = plugin.settings.syncPluginSettings && plugin.configured && !first;
+		const fresh = new Set<string>();
+		for (const folder of unmarked) {
+			// One that took its settings already is not new a second time, also where its marker could not be written.
+			if (wait && !this.settled.has(folder)) fresh.add(folder);
+			else await this.mark(folder);
+		}
+		for (const folder of fresh) if (!this.fresh.has(folder)) plugin.log.add(`${this.idOf(folder)} was installed: its settings are taken from the server if it has them`);
+		this.fresh = fresh;
+		if (first) plugin.app.saveLocalStorage(MARKED_KEY, true);
+	}
+
+	private async mark(folder: string): Promise<void> {
+		try {
+			await this.plugin.app.vault.adapter.write(`${this.dir}/${folder}/${MARKER}`, MARKER_TEXT);
+		} catch (error) {
+			this.plugin.log.detail(`could not mark the folder of ${folder}: ${describe(error)}`);
+		}
 	}
 
 	private storedFolders(): Set<string> | null {
@@ -176,17 +261,12 @@ export class PluginLists {
 		}
 	}
 
-	private get ownPath(): string | null {
-		const device = this.plugin.device.deviceId;
-		return device === null ? null : listPath(this.ownId, device);
-	}
-
-	/** Writes this device's list, if it is shared and differs from what is there. */
+	/** Writes this device's list, if it differs from what is there. */
 	private async writeOwn(): Promise<void> {
 		const { plugin } = this;
-		const path = this.ownPath;
 		const device = plugin.device.deviceId;
-		if (!plugin.settings.syncPluginList || !plugin.configured || path === null || device === null) return;
+		if (!plugin.configured || device === null) return;
+		const path = listPath(this.ownId, device);
 		const text = writeList({ device, name: plugin.device.deviceName, plugins: this.here });
 		try {
 			if ((await plugin.fs.stat(path)) && fromUtf8(await plugin.fs.read(path)) === text) return;
@@ -197,30 +277,13 @@ export class PluginLists {
 		}
 	}
 
-	/** Takes this device's list away, before it stops sharing it. */
-	async removeOwn(): Promise<void> {
-		const { plugin } = this;
-		const path = this.ownPath;
-		if (path === null) return;
-		try {
-			const local = plugin.fs.local(path);
-			if (!(await plugin.app.vault.adapter.exists(local))) return;
-			await plugin.app.vault.adapter.remove(local);
-			plugin.fs.rescanConfig();
-			// While the list is still synced, so that the other devices lose it too.
-			await plugin.manager?.syncNow();
-		} catch (error) {
-			plugin.log.add(`could not remove this device's list of plugins: ${describe(error)}`);
-		}
-	}
-
 	/** Reads the lists of the other devices. Returns whether they changed. */
 	async loadOthers(): Promise<boolean> {
 		const { plugin } = this;
 		const adapter = plugin.app.vault.adapter;
 		const folder = plugin.fs.local(`${CONFIG_PREFIX}plugins/${this.ownId}/${LISTS_FOLDER}`);
 		const lists: DeviceList[] = [];
-		if (plugin.settings.syncPluginList) {
+		if (plugin.configured) {
 			try {
 				const files = (await adapter.exists(folder)) ? (await adapter.list(folder)).files : [];
 				for (const file of files) {
@@ -252,7 +315,6 @@ export class PluginLists {
 	 */
 	async dropSignedOut(devices: { id: number; revoked: boolean }[]): Promise<void> {
 		const { plugin } = this;
-		if (!plugin.settings.syncPluginList) return;
 		const revoked = new Set(devices.filter((device) => device.revoked).map((device) => device.id));
 		let removed = 0;
 		for (const list of this.others) {
@@ -271,125 +333,57 @@ export class PluginLists {
 		await this.listsArrived();
 	}
 
+	// Settings of plugins that come and go
+
 	/**
 	 * Right before a sync. A plugin that was removed takes its settings file
-	 * along, which must not be taken for a deletion, and a plugin that was
-	 * installed may have settings on the server.
+	 * along, which must not be taken for a deletion. A plugin that was
+	 * installed may have settings on the server, and what it made up itself
+	 * meanwhile gives way to them.
 	 */
 	async beforeSync(): Promise<void> {
 		const { plugin } = this;
-		const adapter = plugin.app.vault.adapter;
-		try {
-			const names = (await adapter.exists(this.dir)) ? (await adapter.list(this.dir)).folders.map((path) => path.slice(path.lastIndexOf("/") + 1)) : [];
-			if (!this.looked || names.sort().join("\n") !== this.listing) await this.refresh();
-		} catch {
-			// Looked at again before the next sync.
-		}
+		await this.check();
 		const engine = plugin.manager?.engine;
+		this.settling = new Set();
 		if (!engine) return;
-		if (this.gone.length > 0) {
-			const paths = new Set(this.gone.map((folder) => `${CONFIG_PREFIX}plugins/${folder}/data.json`));
-			this.gone = [];
-			await engine.forget((path) => paths.has(path));
+		let pull = this.arrived;
+		this.arrived = false;
+		const forget = new Set(this.gone.map(settingsPath));
+		this.gone = [];
+		if (plugin.settings.syncPluginSettings && this.fresh.size > 0) {
+			this.settling = new Set(this.fresh);
+			// Whatever was known about the settings of an earlier installation is out of date.
+			for (const folder of this.settling) forget.add(settingsPath(folder));
+			pull = true;
 		}
-		if (this.arrived) {
-			this.arrived = false;
+		if (forget.size > 0) await engine.forget((path) => forget.has(path));
+		if (pull) {
 			plugin.fs.rescanConfig();
 			await engine.pullEverythingAgain();
 		}
 	}
 
-	// Installing
-
-	/** Loads the community directory, unless that was done a while ago. */
-	loadDirectory(): Promise<void> {
-		if (this.directoryState === "loaded" && Date.now() - this.directoryAt < DIRECTORY_MAX_AGE) return Promise.resolve();
-		if (this.directoryState === "failed" && Date.now() - this.directoryTried < DIRECTORY_RETRY) return Promise.resolve();
-		this.directoryLoad ??= this.fetchDirectory().finally(() => {
-			this.directoryLoad = null;
-		});
-		return this.directoryLoad;
+	/** Whether the server's version of a file is taken without asking: the settings of a plugin that was just installed. */
+	takesTheirs(path: string): boolean {
+		const owner = path.startsWith(CONFIG_PREFIX) ? settingsOwner(path.slice(CONFIG_PREFIX.length)) : null;
+		return owner !== null && this.settling.has(owner);
 	}
 
-	private async fetchDirectory(): Promise<void> {
-		const before = this.directoryState;
-		const first = before !== "loaded";
-		if (first) this.directoryState = "loading";
-		this.directoryTried = Date.now();
-		try {
-			const list = (await requestUrl({ url: DIRECTORY_URL })).json as unknown;
-			if (!Array.isArray(list)) throw new Error("the list has an unknown form");
-			const directory = new Map<string, string>();
-			for (const item of list as unknown[]) {
-				if (typeof item !== "object" || item === null) continue;
-				const { id, repo } = item as { id?: unknown; repo?: unknown };
-				if (typeof id === "string" && typeof repo === "string") directory.set(id, repo);
-			}
-			this.directory = directory;
-			this.directoryAt = Date.now();
-			this.directoryState = "loaded";
-		} catch (error) {
-			this.plugin.log.add(`could not load the community directory: ${describe(error)}`);
-			this.directoryState = first ? "failed" : "loaded";
+	/** After a sync that reached the server: the plugins that were just installed have what the server had for them. */
+	async afterSync(): Promise<void> {
+		const done = this.settling;
+		this.settling = new Set();
+		for (const folder of done) {
+			this.settled.add(folder);
+			this.fresh.delete(folder);
+			await this.mark(folder);
 		}
-		if (this.directoryState !== before) this.changed();
 	}
 
-	/** Whether this device can run the plugin at all. */
-	usable(row: PluginRow): boolean {
-		return !(row.desktopOnly && Platform.isMobile);
-	}
-
-	/** Opens the plugin's page in Obsidian's own browser of community plugins. */
-	openPage(id: string): void {
-		window.open(`obsidian://show-plugin?id=${encodeURIComponent(id)}`);
-	}
-
-	/**
-	 * Installs a plugin that another device has, in the version that device
-	 * has, and switches it on. With the settings of plugins synced, the
-	 * plugin's settings are fetched before it starts. Where Obsidian's
-	 * installer cannot be used, the plugin's page is opened instead.
-	 */
-	async install(row: PluginRow): Promise<void> {
-		const { plugin } = this;
-		if (this.installing.has(row.id)) return;
-		this.installing.add(row.id);
-		this.changed();
-		try {
-			await this.loadDirectory();
-			const repo = this.directory.get(row.id);
-			if (this.directoryState === "loaded" && repo === undefined) {
-				new Notice(`${row.name} is not in the community directory. It has to be installed by hand.`, 10_000);
-				return;
-			}
-			const internals = (plugin.app as unknown as { plugins?: PluginInternals }).plugins;
-			if (repo === undefined || typeof internals?.installPlugin !== "function") {
-				this.openPage(row.id);
-				return;
-			}
-			// Obsidian tells the person how the installation goes.
-			const installed = await internals.installPlugin(repo, row.newest, { id: row.id, name: row.name, version: row.newest });
-			if (!installed) {
-				this.openPage(row.id);
-				return;
-			}
-			plugin.log.add(`installed ${row.name} ${row.newest} from the community directory`);
-			await this.refresh();
-			// Its settings first, so that it starts with them.
-			if (plugin.settings.syncPluginSettings && !plugin.settings.paused) await plugin.manager?.syncNow();
-			if (typeof internals.enablePluginAndSave === "function") await internals.enablePluginAndSave(row.id);
-			else new Notice(`${row.name} is installed. Switch it on under Community plugins.`, 10_000);
-			await this.refresh();
-			// Obsidian writes down a moment later that the plugin is switched on.
-			window.setTimeout(() => {
-				if (plugin.manager) void this.refresh();
-			}, SAVE_DELAY);
-		} catch (error) {
-			new Notice(`Could not install ${row.name}: ${describe(error)}`, 10_000);
-		} finally {
-			this.installing.delete(row.id);
-			this.changed();
-		}
+	/** Whether a settings file belongs to a plugin that took its settings from the server a while ago. */
+	justInstalled(path: string): boolean {
+		const owner = path.startsWith(CONFIG_PREFIX) ? settingsOwner(path.slice(CONFIG_PREFIX.length)) : null;
+		return owner !== null && this.settled.has(owner);
 	}
 }

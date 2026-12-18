@@ -4,7 +4,7 @@
 import { App } from "obsidian";
 
 import { parseStashName, StashedFile, stashExpiry, stashName } from "../app/stash";
-import { Bytes, toBytes } from "../crypto/bytes";
+import { Bytes } from "../crypto/bytes";
 
 export class Stash {
 	constructor(
@@ -31,10 +31,6 @@ export class Stash {
 			if (copy) found.push(copy);
 		}
 		return found.sort((a, b) => b.time - a.time);
-	}
-
-	async read(copy: StashedFile): Promise<Bytes> {
-		return toBytes(await this.app.vault.adapter.readBinary(`${this.dir}/${copy.name}`));
 	}
 
 	async remove(copy: StashedFile): Promise<void> {
