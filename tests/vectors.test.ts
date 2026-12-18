@@ -58,7 +58,7 @@ describe("test vectors", () => {
 				fromBase64(envelope.wrap.nonce),
 			);
 			expect(again).toEqual(envelope);
-			expect(unwrapKey(envelope, "six words that are wrong ones", vectors.vault_id)).rejects.toThrow(DecryptError);
+			await expect(unwrapKey(envelope, "six words that are wrong ones", vectors.vault_id)).rejects.toThrow(DecryptError);
 		}
 	});
 
@@ -105,13 +105,13 @@ describe("tampering", () => {
 		const blob = await encryptBlob(key, fromHex(a), plain, 16);
 		expect(await decryptBlob(key, fromHex(a), blob)).toEqual(plain);
 
-		expect(decryptBlob(key, fromHex(b), blob)).rejects.toThrow(DecryptError);
+		await expect(decryptBlob(key, fromHex(b), blob)).rejects.toThrow(DecryptError);
 		// Last chunk removed.
-		expect(decryptBlob(key, fromHex(a), blob.slice(0, blob.length - 44))).rejects.toThrow(DecryptError);
+		await expect(decryptBlob(key, fromHex(a), blob.slice(0, blob.length - 44))).rejects.toThrow(DecryptError);
 		const flipped = blob.slice();
 		flipped[20]! ^= 1;
-		expect(decryptBlob(key, fromHex(a), flipped)).rejects.toThrow(DecryptError);
-		expect(decryptBlob(key, fromHex(a), utf8("nope"))).rejects.toThrow(DecryptError);
+		await expect(decryptBlob(key, fromHex(a), flipped)).rejects.toThrow(DecryptError);
+		await expect(decryptBlob(key, fromHex(a), utf8("nope"))).rejects.toThrow(DecryptError);
 	});
 
 	test("round trip through VaultKeys, including a large file", async () => {
@@ -123,7 +123,7 @@ describe("tampering", () => {
 		}
 		const meta: Meta = { path: "a/b.md", mtime: 5, size: 3, tag: "t" };
 		expect(await keys.decryptMeta(id, await keys.encryptMeta(id, meta))).toEqual(meta);
-		expect(keys.decryptMeta("0e".repeat(16), await keys.encryptMeta(id, meta))).rejects.toThrow(DecryptError);
+		await expect(keys.decryptMeta("0e".repeat(16), await keys.encryptMeta(id, meta))).rejects.toThrow(DecryptError);
 	});
 
 	test("paths that differ only in case or Unicode form share a tag", async () => {

@@ -188,7 +188,7 @@ describe("both devices changed the same file", () => {
 		const { world, a, b } = await pair({ "a.md": "one\n" });
 		a.fs.put("a.md", "two\n");
 		a.remote.loseNextAnswer = true;
-		expect(a.sync()).rejects.toThrow("connection lost");
+		await expect(a.sync()).rejects.toThrow("connection lost");
 		await a.syncClean();
 		await world.settle();
 		expect(a.copies()).toEqual([]);
@@ -431,7 +431,7 @@ describe("safety", () => {
 		a.fs.put("a.md", "two\n");
 		a.fs.put("new.md", "new\n");
 		a.remote.offline = true;
-		expect(a.sync()).rejects.toThrow("offline");
+		await expect(a.sync()).rejects.toThrow("offline");
 		expect(a.fs.snapshot()).toEqual({ "a.md": "two\n", "new.md": "new\n" });
 		a.remote.offline = false;
 		await world.settle();

@@ -76,8 +76,8 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 	test("the address is checked before anything else", async () => {
 		const info = await new ServerClient(fetchHttp, server.url).info();
 		expect(info).toMatchObject({ name: "dockersync", protocol: { min: 1, max: 1 } });
-		expect(new ServerClient(fetchHttp, "http://127.0.0.1:9").info()).rejects.toBeInstanceOf(NetworkError);
-		expect(new ServerClient(fetchHttp, `${server.url}/nothing-here`).info()).rejects.toThrow(
+		await expect(new ServerClient(fetchHttp, "http://127.0.0.1:9").info()).rejects.toBeInstanceOf(NetworkError);
+		await expect(new ServerClient(fetchHttp, `${server.url}/nothing-here`).info()).rejects.toThrow(
 			"There is no Docker Sync server at this address.",
 		);
 	});
@@ -85,9 +85,9 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 	test("signing in, and what goes wrong with it", async () => {
 		const client = new ServerClient(fetchHttp, server.url);
 		const wrong = client.signIn("rey", "dsk_wrong", "Laptop");
-		expect(wrong).rejects.toBeInstanceOf(ApiError);
-		expect(wrong).rejects.toMatchObject({ status: 401, code: "bad_credentials" });
-		expect(client.me()).rejects.toMatchObject({ code: "unauthorized", signedOut: true });
+		await expect(wrong).rejects.toBeInstanceOf(ApiError);
+		await expect(wrong).rejects.toMatchObject({ status: 401, code: "bad_credentials" });
+		await expect(client.me()).rejects.toMatchObject({ code: "unauthorized", signedOut: true });
 
 		const signed = await client.signIn("Rey", accountKey, "Laptop");
 		expect(signed.token).toStartWith("dsd_");
@@ -99,7 +99,7 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 		expect(current).toBe(signed.device_id);
 		expect(devices.find((device) => device.id === current)?.name).toBe("Laptop");
 		await client.signOutDevice(current);
-		expect(client.me()).rejects.toMatchObject({ signedOut: true });
+		await expect(client.me()).rejects.toMatchObject({ signedOut: true });
 	});
 
 	test("vaults: create, list, change, delete", async () => {
@@ -111,14 +111,14 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 			label: "Renamed",
 			history_days: 90,
 		});
-		expect(client.updateVault(vault.id, { history_days: 100_000 })).rejects.toMatchObject({ code: "bad_request" });
+		await expect(client.updateVault(vault.id, { history_days: 100_000 })).rejects.toMatchObject({ code: "bad_request" });
 
 		// A wrong passphrase does not open the vault.
 		const envelope = await client.envelope(vault.id);
-		expect(unwrapKey(envelope, "not the passphrase", vault.id)).rejects.toThrow();
+		await expect(unwrapKey(envelope, "not the passphrase", vault.id)).rejects.toThrow();
 
 		await client.deleteVault(vault.id);
-		expect(client.vaultInfo(vault.id)).rejects.toMatchObject({ status: 404 });
+		await expect(client.vaultInfo(vault.id)).rejects.toMatchObject({ status: 404 });
 	});
 
 	test("two devices sync a vault through the server", async () => {
