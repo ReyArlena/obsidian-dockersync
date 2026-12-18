@@ -25,6 +25,9 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 	private devicesLoadedAt = 0;
 	private pluginsLookedAt = 0;
 	private shape: string;
+	/** Folded away again each time the page is opened. */
+	private developerOpen = false;
+	private foldDeveloper: (() => void) | null = null;
 
 	constructor(
 		app: App,
@@ -53,6 +56,8 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 
 	hide(): void {
 		this.flushExcludes();
+		this.developerOpen = false;
+		this.foldDeveloper?.();
 		super.hide();
 	}
 
@@ -85,6 +90,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			{ type: "group", heading: "Devices", items: this.deviceRows() },
 			{ type: "group", heading: "Passphrase", items: this.passphrase() },
 			{ type: "group", heading: "Troubleshooting", items: this.troubleshooting() },
+			this.developer(),
 		];
 	}
 
@@ -137,6 +143,49 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 					setting.addToggle((toggle) => toggle.setValue(plugin.settings.paused).onChange((value) => plugin.setPaused(value)));
 				},
 			},
+		];
+	}
+
+	/**
+	 * Settings hardly anyone has a reason to touch, at the bottom of the page
+	 * and folded away. Folded with a class and not by leaving the rows out, so
+	 * that the search of the settings still finds them.
+	 */
+	private developer(): SettingDefinitionItem {
+		const { plugin } = this;
+		const cls = (): string => (this.developerOpen ? "dockersync-developer" : "dockersync-developer is-collapsed");
+		return {
+			type: "group",
+			heading: "Developer settings",
+			cls: cls(),
+			extraButtons: [
+				(button) => {
+					const show = (): void => {
+						button.setIcon(this.developerOpen ? "chevron-down" : "chevron-right").setTooltip(this.developerOpen ? "Hide" : "Show");
+					};
+					const heading = button.extraSettingsEl.closest<HTMLElement>(".setting-item-heading");
+					const apply = (): void => {
+						heading?.parentElement?.toggleClass("is-collapsed", !this.developerOpen);
+						show();
+					};
+					const fold = (): void => {
+						this.developerOpen = !this.developerOpen;
+						apply();
+					};
+					// Obsidian keeps what it drew when the page is left, so it is folded by hand then.
+					this.foldDeveloper = apply;
+					apply();
+					button.onClick(fold);
+					// The whole heading folds and unfolds, not only the small arrow.
+					// Set as a property: the heading may be used again when the page is drawn again.
+					if (heading) {
+						heading.onclick = (event) => {
+							if (!button.extraSettingsEl.contains(event.target as Node)) fold();
+						};
+					}
+				},
+			],
+			items: [
 			{
 				name: "Live updates",
 				desc: "Keeps a connection to the server open, so changes from your other devices arrive within a second. Without it they arrive at the next sync.",
@@ -186,7 +235,8 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 					});
 				},
 			},
-		];
+			],
+		};
 	}
 
 	private notSynced(): SettingDefinition[] {

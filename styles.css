@@ -386,3 +386,12 @@
 		overflow: visible;
 	}
 }
+
+.dockersync-developer > .setting-item-heading {
+	cursor: var(--cursor);
+}
+
+.dockersync-developer.is-collapsed > .setting-items,
+.dockersync-developer.is-collapsed > .setting-group-search {
+	display: none;
+}
