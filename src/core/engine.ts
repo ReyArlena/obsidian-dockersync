@@ -52,6 +52,18 @@ export interface EngineOptions {
 	replaceOnConflict?: (path: string) => boolean;
 	/** Keeps a copy of a file that is about to be replaced, in case that was wrong. */
 	stash?: (path: string, data: Bytes) => Promise<void>;
+	/**
+	 * Files for which this device's version is kept where it differs from the
+	 * server's, and sent to the server as the newer one. For when the person
+	 * chose that, instead of the usual way of settling a conflict.
+	 */
+	keepMine?: (path: string) => boolean;
+	/**
+	 * Files whose disappearance from this device is not a deletion: the file
+	 * is forgotten here and stays on the server. For files that go away with
+	 * something else, such as a plugin's settings when the plugin is removed.
+	 */
+	forgetWhenMissing?: (path: string) => boolean;
 	now?: () => number;
 	log?: (message: string) => void;
 	onProgress?: (progress: Progress) => void;
@@ -212,6 +224,22 @@ export class SyncEngine {
 		await this.store.setSeq(0);
 	}
 
+	/**
+	 * Forgets what is known about the files that match, without touching
+	 * them. At the next sync they are met as if for the first time, which
+	 * together with `pullEverythingAgain` compares each with the server's.
+	 * Not while a sync is running.
+	 */
+	async forget(matches: (path: string) => boolean): Promise<number> {
+		let forgotten = 0;
+		for (const entry of [...this.entries.values()]) {
+			if (!matches(entry.path) && !matches(entry.at ?? entry.path)) continue;
+			await this.dropEntry(entry);
+			forgotten++;
+		}
+		return forgotten;
+	}
+
 	/** Every synced file this device knows. */
 	allEntries(): Entry[] {
 		return [...this.entries.values()];
@@ -364,7 +392,13 @@ export class SyncEngine {
 			status,
 		);
 		for (const entry of missing) {
-			if (!status.has(entry.id)) status.set(entry.id, { kind: "missing" });
+			if (status.has(entry.id)) continue;
+			if (this.options.forgetWhenMissing?.(entry.path)) {
+				await this.dropEntry(entry);
+				this.log(`${entry.path} is gone from this device and stays on the server`);
+			} else {
+				status.set(entry.id, { kind: "missing" });
+			}
 		}
 		return { status, untracked };
 	}
@@ -557,8 +591,7 @@ export class SyncEngine {
 		if (!entry) {
 			if (record.deleted || this.excluded(meta.path)) return false;
 			if (this.options.mayWrite && !(await this.options.mayWrite(meta.path))) return false;
-			await this.install(record, meta, scan, report);
-			report.changed.push(meta.path);
+			if (await this.install(record, meta, scan, report)) report.changed.push(meta.path);
 			return true;
 		}
 		if (this.excluded(entry.at ?? entry.path)) return false;
@@ -624,8 +657,12 @@ export class SyncEngine {
 		return true;
 	}
 
-	/** Brings a file to this device that it does not have yet. */
-	private async install(record: RemoteRecord, meta: Meta, scan: Scan, report: SyncReport): Promise<void> {
+	/**
+	 * Brings a file to this device that it does not have yet. Returns whether
+	 * that wrote to the device: not if the file was already there as it is on
+	 * the server, or is kept as it is here.
+	 */
+	private async install(record: RemoteRecord, meta: Meta, scan: Scan, report: SyncReport): Promise<boolean> {
 		const path = meta.path;
 		const clean = async (stat: FileStat): Promise<void> => {
 			await this.setEntry({
@@ -655,18 +692,29 @@ export class SyncEngine {
 		} else if (occupant) {
 			// A file was made at the same path on this device and on another.
 			const mine = await this.fs.read(path);
-			if ((await this.keys.contentTag(mine)) === meta.tag) return clean(occupant);
-			const theirs = await this.fetch(record);
-			if (theirs.length === 0 && mine.length > 0) {
-				// Theirs is empty: treat this device's file as an edit of it.
+			if ((await this.keys.contentTag(mine)) === meta.tag) {
+				await clean(occupant);
+				return false;
+			}
+			const edit = async (): Promise<boolean> => {
+				// With a time and size that match nothing, the next scan sees an edit.
 				await clean({ path, mtime: -1, size: -1 });
 				scan.status.set(record.id, { kind: "modified" });
-				return;
+				return false;
+			};
+			if (mine.length > 0 && this.options.keepMine?.(path)) {
+				this.log(`${path} differs from the server's: this device's is kept and sent`);
+				return edit();
 			}
+			const theirs = await this.fetch(record);
+			// Theirs is empty: treat this device's file as an edit of it.
+			if (theirs.length === 0 && mine.length > 0) return edit();
 			if (mine.length > 0) await this.keepCopy(path, mine, scan, report);
-			return clean(await this.fs.write(path, theirs, meta.mtime));
+			await clean(await this.fs.write(path, theirs, meta.mtime));
+			return true;
 		}
-		return clean(await this.fs.write(path, await this.fetch(record), meta.mtime));
+		await clean(await this.fs.write(path, await this.fetch(record), meta.mtime));
+		return true;
 	}
 
 	/**
@@ -684,6 +732,10 @@ export class SyncEngine {
 	): Promise<boolean> {
 		const mine = await this.fs.read(path);
 		if ((await this.keys.contentTag(mine)) === meta.tag) return false;
+		if (this.options.keepMine?.(path)) {
+			this.log(`${path} changed on two devices: this device's is kept and sent`);
+			return true;
+		}
 		const theirs = await this.fetch(record);
 
 		if (isMergeable(path)) {

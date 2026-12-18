@@ -566,6 +566,85 @@ describe("safety", () => {
 		expect(c.stashed).toEqual({ ".obsidian/app.json": '{"a":9}' });
 	});
 
+	test("this device's settings are kept where the person chose that", async () => {
+		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', ".obsidian/hotkeys.json": "{}" });
+		// A device that joins with settings of its own, and wants to keep them.
+		const c = await world.device("Tablet");
+		c.fs.put(".obsidian/app.json", '{"a":9}');
+		c.fs.put(".obsidian/hotkeys.json", '{"k":1}');
+		c.keepMine = (path) => path === ".obsidian/app.json";
+		const report = await c.syncClean();
+		expect(report.replaced).toEqual([".obsidian/hotkeys.json"]);
+		expect(report.sent).toEqual([".obsidian/app.json"]);
+		// Only what was written on this device counts as changed on it.
+		expect(report.changed).toEqual([".obsidian/hotkeys.json"]);
+		await world.settle();
+		// The chosen file went to the others, the other one came from the server as usual.
+		expect(a.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":9}', ".obsidian/hotkeys.json": "{}" });
+		expect(b.fs.snapshot()).toEqual(a.fs.snapshot());
+		expect(c.fs.snapshot()).toEqual(a.fs.snapshot());
+		expect(c.stashed).toEqual({ ".obsidian/hotkeys.json": '{"k":1}' });
+
+		// The same for a file this device already synced, changed on two devices.
+		a.fs.put(".obsidian/app.json", '{"a":10}');
+		c.fs.put(".obsidian/app.json", '{"a":11}');
+		await a.syncClean();
+		await world.settle();
+		expect(a.fs.text(".obsidian/app.json")).toBe('{"a":11}');
+		expect(b.fs.text(".obsidian/app.json")).toBe('{"a":11}');
+		expect(Object.keys(c.stashed)).toEqual([".obsidian/hotkeys.json"]);
+	});
+
+	test("files that are forgotten are met again as if for the first time", async () => {
+		const { world, a, b } = await pair({ ".obsidian/app.json": '{"a":1}', "note.md": "one\n" });
+		// Settings sync was off on the phone for a while, and both sides moved on.
+		b.isExcluded = (path) => path.startsWith(".obsidian/");
+		a.fs.put(".obsidian/app.json", '{"a":2}');
+		b.fs.put(".obsidian/app.json", '{"a":3}');
+		await world.settle();
+		expect(b.fs.text(".obsidian/app.json")).toBe('{"a":3}');
+
+		// Switched on again: the server's wins, as for a device that joins.
+		b.isExcluded = undefined;
+		expect(await b.engine.forget((path) => path.startsWith(".obsidian/"))).toBe(1);
+		await b.engine.pullEverythingAgain();
+		const report = await b.syncClean();
+		expect(report.replaced).toEqual([".obsidian/app.json"]);
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ ".obsidian/app.json": '{"a":2}', "note.md": "one\n" });
+		expect(a.fs.snapshot()).toEqual(b.fs.snapshot());
+		expect(b.stashed).toEqual({ ".obsidian/app.json": '{"a":3}' });
+	});
+
+	test("the settings of a plugin that is removed stay on the server", async () => {
+		const settings = ".obsidian/plugins/dataview/data.json";
+		const { world, a, b } = await pair({ [settings]: '{"real":true}', "note.md": "one\n" });
+		b.forgetWhenMissing = (path) => path.endsWith("/data.json");
+
+		// Removing the plugin on the phone takes its settings file along.
+		b.fs.delete(settings);
+		const report = await b.syncClean();
+		expect(report.pushed).toBe(0);
+		await world.settle();
+		expect(a.fs.text(settings)).toBe('{"real":true}');
+		expect(b.fs.text(settings)).toBeUndefined();
+
+		// Installed again, it starts with settings of its own. The server's are taken.
+		b.fs.put(settings, '{"default":true}');
+		await b.engine.pullEverythingAgain();
+		await world.settle();
+		expect(b.fs.text(settings)).toBe('{"real":true}');
+		expect(a.fs.text(settings)).toBe('{"real":true}');
+		expect(b.stashed).toEqual({ [settings]: '{"default":true}' });
+
+		// Removed and installed again without settings: they come back from the server.
+		b.fs.delete(settings);
+		await b.syncClean();
+		await b.engine.pullEverythingAgain();
+		await world.settle();
+		expect(b.fs.text(settings)).toBe('{"real":true}');
+	});
+
 	test("the report names what changed on this device", async () => {
 		const { a, b } = await pair({ "a.md": "one\n", "b.md": "two\n", "c.md": "three\n" });
 		a.fs.put("a.md", "edited\n");

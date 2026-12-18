@@ -47,6 +47,8 @@ export interface ManagerOptions {
 	stash?: EngineOptions["stash"];
 	mayWrite?: EngineOptions["mayWrite"];
 	replaceOnConflict?: EngineOptions["replaceOnConflict"];
+	keepMine?: EngineOptions["keepMine"];
+	forgetWhenMissing?: EngineOptions["forgetWhenMissing"];
 	/** Called before each sync, for example to save what is open in an editor. */
 	beforeSync?: () => Promise<void>;
 	onStatus?: (status: Status) => void;
@@ -135,6 +137,8 @@ export class SyncManager {
 			stash: options.stash,
 			mayWrite: options.mayWrite,
 			replaceOnConflict: options.replaceOnConflict,
+			keepMine: options.keepMine,
+			forgetWhenMissing: options.forgetWhenMissing,
 			now: options.now,
 			log: options.log,
 			onProgress: (progress) => state.manager?.update({ progress }),

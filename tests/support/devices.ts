@@ -15,6 +15,8 @@ export class Device {
 	maxFileSize: number | undefined;
 	readonly stashed: Record<string, string> = {};
 	mayWrite: ((path: string) => boolean) | undefined;
+	keepMine: ((path: string) => boolean) | undefined;
+	forgetWhenMissing: ((path: string) => boolean) | undefined;
 
 	constructor(
 		readonly name: string,
@@ -37,6 +39,8 @@ export class Device {
 			maxFileSize: () => this.maxFileSize,
 			mayWrite: (path) => Promise.resolve(this.mayWrite?.(path) ?? true),
 			replaceOnConflict: (path) => path.startsWith(".obsidian/"),
+			keepMine: (path) => this.keepMine?.(path) ?? false,
+			forgetWhenMissing: (path) => this.forgetWhenMissing?.(path) ?? false,
 			stash: (path, data) => {
 				this.stashed[path] = new TextDecoder().decode(data);
 				return Promise.resolve();
