@@ -1,6 +1,8 @@
 import { App, Notice, PluginSettingTab, Setting, SettingDefinition, SettingDefinitionItem } from "obsidian";
 
+import { PluginRow, versionsDiffer } from "../../app/plugin-list";
 import type DockerSyncPlugin from "../../main";
+import type { ConfigSetting } from "../../main";
 import { DeviceInfo } from "../../transport/client";
 import { FIXED_EXCLUDES } from "../settings";
 import { confirm } from "./confirm";
@@ -8,6 +10,7 @@ import { DeletedModal } from "./deleted-modal";
 import { SharesModal } from "./shares-modal";
 import { LogModal } from "./log-modal";
 import { PassphraseModal } from "./passphrase-modal";
+import { StashModal } from "./stash-modal";
 import { ago, bytes, count, summarise } from "./text";
 
 const INTERVALS = [1, 2, 5, 10, 15, 30, 60];
@@ -45,7 +48,8 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 
 	private currentShape(): string {
 		const { plugin } = this;
-		return `${plugin.configured}|${plugin.client !== null}|${plugin.vaultInfo !== null}|${plugin.shares.base}`;
+		const toggles = `${plugin.settings.syncPluginList}|${plugin.settings.syncPluginSettings}`;
+		return `${plugin.configured}|${plugin.client !== null}|${plugin.vaultInfo !== null}|${plugin.shares.base}|${plugin.stashed.length}|${toggles}|${plugin.plugins.revision}`;
 	}
 
 	hide(): void {
@@ -76,6 +80,7 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 			{ type: "group", heading: "Syncing", items: this.syncing() },
 			{ type: "group", heading: "Not synced", items: this.notSynced() },
 			{ type: "group", heading: "Obsidian settings", items: this.obsidianSettings() },
+			{ type: "group", heading: "Community plugins", items: this.communityPlugins() },
 			{ type: "group", heading: "Sharing", items: this.sharing() },
 			{ type: "group", heading: "History", items: this.history() },
 			{ type: "group", heading: "Devices", items: this.deviceRows() },
@@ -248,40 +253,119 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 		return items;
 	}
 
-	private obsidianSettings(): SettingDefinition[] {
+	/** A switch for one part of Obsidian's settings. Switching it on may ask whose settings to use. */
+	private configToggle(key: ConfigSetting, name: string, desc: string): SettingDefinition {
 		const { plugin } = this;
-		const toggle = (
-			key: "syncCoreSettings" | "syncAppearance" | "syncPlugins" | "syncPluginSettings",
-			name: string,
-			desc: string,
-		): SettingDefinition => ({
+		return {
 			name,
 			desc,
 			aliases: ["config", "settings sync"],
 			render: (setting) => {
-				setting.addToggle((control) =>
+				setting.addToggle((control) => {
+					let busy = false;
 					control.setValue(plugin.settings[key]).onChange(async (value) => {
-						plugin.settings[key] = value;
-						await plugin.excludesChanged();
-					}),
-				);
+						if (busy) return;
+						busy = true;
+						control.setDisabled(true);
+						try {
+							if (!value) await plugin.disableConfig(key);
+							else if (!(await plugin.enableConfig(key))) control.setValue(false);
+						} catch (error) {
+							new Notice(`Could not change the setting: ${describe(error)}`);
+							control.setValue(plugin.settings[key]);
+						} finally {
+							control.setDisabled(false);
+							busy = false;
+						}
+					});
+				});
 			},
-		});
-		return [
+		};
+	}
+
+	private obsidianSettings(): SettingDefinition[] {
+		const { plugin } = this;
+		const items: SettingDefinition[] = [
 			{
 				name: "Sync the settings of Obsidian",
-				desc: "Chosen for each device, so a phone does not have to take what the desktop uses. Where two devices differ, the settings already on the server win and this device's are kept in the stash for a week. Most settings take effect after a reload, which you are asked for. The layout of windows and panes is never synced.",
+				desc: "Chosen for each device, so a phone does not have to take what the desktop uses. When you switch one on and this device differs from the server, you are asked whose settings to use. After that, settings changed on two devices at once become the server's, and this device's are kept for a week. Most settings take effect after a reload, which you are asked for. The layout of windows and panes is never synced.",
 				searchable: false,
 			},
-			toggle("syncCoreSettings", "Options and hotkeys", "Editor, files and links, appearance options, hotkeys, and the settings of core plugins."),
-			toggle("syncAppearance", "Themes and snippets", "Installed themes and CSS snippets."),
-			toggle(
-				"syncPlugins",
-				"Community plugins",
-				"Which community plugins are installed and enabled, and the plugins themselves. A plugin arriving this way runs with the same rights as one you install by hand.",
-			),
-			toggle("syncPluginSettings", "Settings of community plugins", "The settings each community plugin keeps. Docker Sync's own are never synced."),
+			this.configToggle("syncCoreSettings", "Options and hotkeys", "Editor, files and links, appearance options, hotkeys, and the settings of core plugins."),
+			this.configToggle("syncAppearance", "Themes and snippets", "Installed themes and CSS snippets."),
 		];
+		const kept = plugin.stashed;
+		if (kept.length > 0) {
+			items.push({
+				name: "Replaced settings",
+				desc:
+					kept.length === 1
+						? `A settings file of this device that the server's replaced is kept in ${plugin.stashDir} for a week. To get it back, choose Show and then Restore.`
+						: `${kept.length} settings files of this device that the server's replaced are kept in ${plugin.stashDir}, each for a week. To get one back, choose Show and then Restore.`,
+				aliases: ["stash", "backup", "restore"],
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText("Show").onClick(() => plugin.show(new StashModal(this.app, plugin))));
+				},
+			});
+		}
+		return items;
+	}
+
+	private communityPlugins(): SettingDefinition[] {
+		const { plugin } = this;
+		const lists = plugin.plugins;
+		const items: SettingDefinition[] = [
+			this.configToggle(
+				"syncPluginList",
+				"Sync the list of community plugins",
+				"Each device tells the others which community plugins it has, and they are listed below. The plugins themselves are not synced: one that another device has is installed here from the community directory, with the button next to it. For that, the directory's list and the plugin are fetched from GitHub. Which plugins are switched on stays up to each device.",
+			),
+			this.configToggle(
+				"syncPluginSettings",
+				"Sync the settings of community plugins",
+				"The settings each community plugin keeps, for the plugins that are installed on this device. Removing a plugin here leaves its settings on your other devices alone. Docker Sync's own settings are never synced.",
+			),
+		];
+		if (!plugin.settings.syncPluginList) return items;
+
+		const rows = lists.rows();
+		// Whether a missing plugin can be installed is only known with the directory at hand.
+		if (rows.some((row) => !row.here)) void lists.loadDirectory();
+		if (rows.length === 0) {
+			items.push({ name: "No community plugins", desc: "None of your devices has listed one yet.", searchable: false });
+		}
+		for (const row of rows) items.push(this.pluginRow(row));
+		return items;
+	}
+
+	private pluginRow(row: PluginRow): SettingDefinition {
+		const lists = this.plugin.plugins;
+		const state = (plugin: { version: string; enabled: boolean }): string => `${plugin.version}, ${plugin.enabled ? "on" : "off"}`;
+		const where = [...(row.here ? [`This device ${state(row.here)}`] : []), ...row.elsewhere.map((entry) => `${entry.device} ${state(entry.plugin)}`)];
+		return {
+			name: row.name,
+			searchable: false,
+			render: (setting) => {
+				setting.setDesc(
+					createFragment((el) => {
+						el.createDiv({ text: where.join(" \u00b7 ") });
+						if (row.here && versionsDiffer(row)) el.createDiv({ text: "Not the same version everywhere. Update it under Community plugins where it is older." });
+					}),
+				);
+				const note = (text: string): void => void setting.controlEl.createSpan({ text, cls: "dockersync-plugin-state" });
+				if (row.here) return note("Installed");
+				if (!lists.usable(row)) return note("Desktop only");
+				if (lists.installing.has(row.id)) return note("Installing");
+				if (lists.listed(row.id) === false) return note("Not in the community directory");
+				setting.addExtraButton((button) =>
+					button
+						.setIcon("external-link")
+						.setTooltip("Show in the community directory")
+						.onClick(() => lists.openPage(row.id)),
+				);
+				setting.addButton((button) => button.setButtonText("Install").onClick(() => void lists.install(row)));
+			},
+		};
 	}
 
 	private sharing(): SettingDefinition[] {
@@ -390,6 +474,8 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 				for (const device of list) if (device.last_seen_at) device.last_seen_at -= device.last_seen_at % 60_000;
 				this.devices = { list, current: answer.current };
 				this.devicesProblem = null;
+				// What a signed-out device had installed is of no interest any more.
+				void this.plugin.plugins.dropSignedOut(answer.devices);
 				finish();
 			},
 			(error: unknown) => {

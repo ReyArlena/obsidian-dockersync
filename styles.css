@@ -280,3 +280,8 @@
 .dockersync-shares-modal {
 	width: min(760px, 92vw);
 }
+
+.dockersync-plugin-state {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}

@@ -124,11 +124,15 @@ export class ObsidianFs implements VaultFs {
 		return key(found) !== before;
 	}
 
+	/** The settings files of the given categories that are on this device, whether they are synced or not. */
+	settingsFiles(choice: ConfigChoice): Promise<FileStat[]> {
+		return this.config ? this.scanConfig(this.config, choice) : Promise.resolve([]);
+	}
+
 	/** The settings files this device syncs, found by looking through the folder. */
-	private async scanConfig(config: ConfigSource): Promise<FileStat[]> {
+	private async scanConfig(config: ConfigSource, choice = config.choice()): Promise<FileStat[]> {
 		const adapter = this.app.vault.adapter;
 		const dir = this.app.vault.configDir;
-		const choice = config.choice();
 		const found: FileStat[] = [];
 
 		const consider = async (local: string): Promise<void> => {

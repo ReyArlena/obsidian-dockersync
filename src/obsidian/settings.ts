@@ -19,8 +19,9 @@ export interface Settings {
 	/** Which parts of Obsidian's own settings folder are synced on this device. */
 	syncCoreSettings: boolean;
 	syncAppearance: boolean;
-	syncPlugins: boolean;
 	syncPluginSettings: boolean;
+	/** Whether this device shares which community plugins it has, and shows what the others have. */
+	syncPluginList: boolean;
 	/** Name of the property a shared note's link is written to. Empty to leave notes alone. */
 	shareProperty: string;
 }
@@ -40,8 +41,8 @@ export const DEFAULT_SETTINGS: Settings = {
 	debugLog: false,
 	syncCoreSettings: false,
 	syncAppearance: false,
-	syncPlugins: false,
 	syncPluginSettings: false,
+	syncPluginList: false,
 	shareProperty: "share",
 };
 

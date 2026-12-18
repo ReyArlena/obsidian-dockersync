@@ -12,8 +12,9 @@ Work in progress. There is no release yet.
 ## How it works
 
 The plugin needs the [Docker Sync server](https://github.com/ReyArlena/obsidian-dockersync-server)
-running somewhere your devices can reach. The plugin connects only to the server address you enter and
-sends your vault there, encrypted. Nothing is sent anywhere else.
+running somewhere your devices can reach. The plugin sends your vault to the server address you enter,
+encrypted, and nowhere else. The one other address it can ask is GitHub, for the list of community
+plugins, and only if you switch that on: see [Community plugins](#community-plugins).
 
 Your vault is encrypted with a key that is made on your first device. A six-word passphrase, also made
 by the plugin, lets your other devices get that key. Keep the passphrase in a password manager: the
@@ -41,16 +42,37 @@ The state of sync is in the status bar, and behind the cloud icon in the ribbon 
 ## Obsidian's settings
 
 Off by default. In the plugin's settings you choose, for each device, which parts of Obsidian's own
-settings folder are synced: options and hotkeys, themes and snippets, community plugins, and the
-settings of community plugins. A phone can leave out what only the desktop needs.
+settings folder are synced: options and hotkeys, themes and snippets, and the settings of community
+plugins. A phone can leave out what only the desktop needs.
 
 - Most settings take effect after a reload. When settings arrive from another device you are asked.
 - The layout of windows and panes is never synced, and neither are this plugin's own settings.
-- When two devices changed the same settings file, the one already on the server is taken and this
-  device's is kept in the stash folder of the plugin for a week.
-- A plugin that arrives this way runs with the same rights as one you install by hand. The server
-  cannot change it, because it has no key.
-- A plugin folder that is a symbolic link is left out unless you switch on syncing of linked folders.
+- When you switch a part on and this device's settings differ from the server's, you are asked whose
+  to use: the server's, or this device's, which then go to your other devices.
+- After that, a settings file changed on two devices at once becomes the server's. This device's is
+  kept for a week in the `stash` folder inside the plugin's folder. While something is kept there,
+  the plugin's settings show it, with a button that puts it back.
+- The settings of a plugin are synced on the devices that have that plugin. Removing a plugin on one
+  device leaves its settings on the others alone.
+
+## Community plugins
+
+Plugins themselves are not synced. With "Sync the list of community plugins" on, each device tells
+the others which community plugins it has, in which version, and whether they are switched on. The
+plugin's settings then list every plugin any of your devices has:
+
+- A plugin another device has gets an Install button. It is installed from the community directory
+  by Obsidian's own installer, in the version the other device has, and switched on. If its settings
+  are synced, it starts with them.
+- A plugin that is not in the community directory, or that only runs on desktop, is listed without a
+  button.
+- Which plugins are switched on stays up to each device.
+- The list of a device that is signed out is removed.
+
+For this the plugin reads the list of the community directory from GitHub
+(`raw.githubusercontent.com/obsidianmd/obsidian-releases`), the same list Obsidian itself reads, and
+Obsidian downloads the plugin from its GitHub release. Neither happens while the list is switched
+off. Nothing about you or your vault is sent.
 
 ## Sharing a note
 
@@ -82,8 +104,8 @@ The sign-in of a device and the key of the vault are kept in Obsidian's keychain
 settings file. On a system without a secret store, Obsidian keeps its keychain unencrypted and tells
 you so. Your notes are in plain files on the same device either way.
 
-Not synced: empty folders, symbolic links unless you switch them on, and whatever is on the exclude list
-of the device. Requires Obsidian 1.13 or later.
+Not synced: community plugins themselves, empty folders, symbolic links unless you switch them on, and
+whatever is on the exclude list of the device. Requires Obsidian 1.13 or later.
 
 ## Development
 

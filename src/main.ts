@@ -1,17 +1,22 @@
 import { Menu, Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
 
-import { ConfigChoice, CONFIG_PREFIX, configSynced } from "./app/config-files";
+import { categoryOf, ConfigCategory, ConfigChoice, CONFIG_PREFIX, settingsOwner } from "./app/config-files";
 import { SyncLog } from "./app/log";
 import { Status, SyncManager } from "./app/manager";
+import { compare } from "./app/preview";
+import { StashedFile } from "./app/stash";
 import { SyncReport } from "./core/engine";
 import { excludeMatcher } from "./core/paths";
 import { Bytes } from "./crypto/bytes";
 import { VaultKeys } from "./crypto/format";
 import { DeviceStore } from "./obsidian/device";
 import { obsidianHttp } from "./obsidian/http";
+import { PluginLists } from "./obsidian/plugins";
 import { DEFAULT_SETTINGS, FIXED_EXCLUDES, readSettings, Settings } from "./obsidian/settings";
+import { Stash } from "./obsidian/stash";
 import { IdbStore } from "./obsidian/state-db";
 import { SymlinkIndex } from "./obsidian/symlinks";
+import { chooseSide } from "./obsidian/ui/choose-side";
 import { confirm } from "./obsidian/ui/confirm";
 import { DeletedModal } from "./obsidian/ui/deleted-modal";
 import { HistoryModal } from "./obsidian/ui/history-modal";
@@ -26,7 +31,6 @@ import { ObsidianFs } from "./obsidian/vault-fs";
 import { ShareManager } from "./share/shares";
 import { Account, ServerClient, VaultInfo } from "./transport/client";
 
-const STASH_DAYS = 7;
 const MIB = 1024 * 1024;
 
 function defaultDeviceName(): string {
@@ -38,6 +42,27 @@ function defaultDeviceName(): string {
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+/** The settings toggles, and the part of the settings folder each one stands for. */
+export const CONFIG_SETTINGS = {
+	syncCoreSettings: "core",
+	syncAppearance: "appearance",
+	syncPluginSettings: "plugin-settings",
+	syncPluginList: "plugin-list",
+} as const satisfies Record<string, ConfigCategory>;
+
+export type ConfigSetting = keyof typeof CONFIG_SETTINGS;
+
+const CONFIG_NAMES: Record<ConfigCategory, string> = {
+	core: "options and hotkeys",
+	appearance: "themes and snippets",
+	"plugin-settings": "the settings of community plugins",
+	"plugin-list": "the list of community plugins",
+};
 
 /** How often the settings folder is looked through for changes made on this device. */
 const CONFIG_WATCH_EVERY = 30_000;
@@ -60,6 +85,9 @@ export default class DockerSyncPlugin extends Plugin {
 	});
 
 	readonly shares = new ShareManager(this);
+	readonly plugins = new PluginLists(this);
+	/** The settings files of this device that the server's replaced and that are still kept. */
+	stashed: StashedFile[] = [];
 
 	manager: SyncManager | null = null;
 	client: ServerClient | null = null;
@@ -84,6 +112,11 @@ export default class DockerSyncPlugin extends Plugin {
 	private reloadNotice: Notice | null = null;
 	/** Notes the plugin is saving itself right before a sync. */
 	private saving = new Set<string>();
+	private stashStore: Stash | null = null;
+	/** Settings files for which the person chose this device's version over the server's. */
+	private keepMine = new Set<string>();
+	/** Parts of the settings that were switched on, to be met at the next sync as if for the first time. */
+	private switchedOn: ConfigCategory[] = [];
 
 	async onload(): Promise<void> {
 		this.settings = readSettings(await this.loadData());
@@ -238,17 +271,26 @@ export default class DockerSyncPlugin extends Plugin {
 		return {
 			core: this.settings.syncCoreSettings,
 			appearance: this.settings.syncAppearance,
-			plugins: this.settings.syncPlugins,
 			"plugin-settings": this.settings.syncPluginSettings,
+			"plugin-list": this.settings.syncPluginList,
 		};
 	}
 
-	isExcluded = (path: string): boolean => {
+	isExcluded = (path: string): boolean => this.excludedWith(path, this.configChoice);
+
+	/** Whether a path is left out, if the given parts of the settings folder were synced. */
+	private excludedWith(path: string, choice: ConfigChoice): boolean {
 		if (path.startsWith(CONFIG_PREFIX)) {
-			return !configSynced(path, this.configChoice, this.manifest.id) || this.symlinks.skipped(this.fs.local(path));
+			const relative = path.slice(CONFIG_PREFIX.length);
+			const category = categoryOf(path, this.manifest.id);
+			if (category === null || !choice[category]) return true;
+			// The settings of a plugin are only kept where the plugin is.
+			const owner = settingsOwner(relative);
+			if (category === "plugin-settings" && owner !== null && !this.plugins.installedIn(owner)) return true;
+			return this.symlinks.skipped(this.fs.local(path));
 		}
 		return this.fixedExcludes(path) || this.userExcludes(path) || this.symlinks.skipped(path);
-	};
+	}
 
 	/** Looks whether a path leads through a link, right before something is written there. */
 	private mayWrite = async (path: string): Promise<boolean> => {
@@ -266,6 +308,92 @@ export default class DockerSyncPlugin extends Plugin {
 		// Files that are synced again may have changed on the server meanwhile.
 		await this.manager.engine.pullEverythingAgain();
 		this.manager.wake();
+	}
+
+	/** What a settings file is called when it is shown to the person. */
+	settingsFileName(path: string): string {
+		const relative = path.startsWith(CONFIG_PREFIX) ? path.slice(CONFIG_PREFIX.length) : path;
+		const owner = settingsOwner(relative);
+		if (owner === null) return relative;
+		const name = this.plugins.here.find((plugin) => plugin.id === owner)?.name ?? owner;
+		return `Settings of ${name}`;
+	}
+
+	/** The settings files of one part of the settings that differ between this device and the server. */
+	private async differingSettings(category: ConfigCategory): Promise<string[]> {
+		const { client, keys } = this;
+		if (!client || !keys) throw new Error("sync is not running");
+		const choice: ConfigChoice = { core: false, appearance: false, "plugin-settings": false, "plugin-list": false, [category]: true };
+		const files = await this.fs.settingsFiles(choice);
+		const preview = await compare(files, this.fs, client.vault(this.settings.vaultId), keys, (path) => this.excludedWith(path, choice));
+		return preview.conflicts.sort();
+	}
+
+	/**
+	 * Switches on syncing of one part of Obsidian's settings. Where this
+	 * device and the server differ, the person says whose are used. Returns
+	 * false if they decided against switching it on.
+	 */
+	async enableConfig(key: ConfigSetting): Promise<boolean> {
+		const category = CONFIG_SETTINGS[key];
+		if (category !== "plugin-list") {
+			if (!this.manager) {
+				new Notice("Sync has to be running to switch this on.");
+				return false;
+			}
+			let differing: string[] | null = null;
+			try {
+				differing = await this.differingSettings(category);
+			} catch (error) {
+				this.log.add(`could not compare ${CONFIG_NAMES[category]} with the server: ${describe(error)}`);
+			}
+			if (differing === null) {
+				const yes = await confirm(this.app, {
+					title: `Sync ${CONFIG_NAMES[category]}?`,
+					text: "The server could not be asked which of them differ from this device's. Where they do, the server's are taken. This device's are then kept for a week and can be restored here in the settings.",
+					yes: "Switch on",
+				});
+				if (!yes) return false;
+			} else if (differing.length > 0) {
+				const side = await chooseSide(this.app, {
+					title: `Sync ${CONFIG_NAMES[category]}?`,
+					text: "These differ between this device and the server:",
+					items: differing.map((path) => this.settingsFileName(path)),
+				});
+				if (side === null) return false;
+				if (side === "mine") for (const path of differing) this.keepMine.add(path);
+			}
+			// Whatever was known from an earlier time is out of date.
+			this.switchedOn.push(category);
+		}
+		this.settings[key] = true;
+		await this.excludesChanged();
+		if (category === "plugin-list" || category === "plugin-settings") await this.plugins.refresh();
+		this.statusChanged();
+		return true;
+	}
+
+	async disableConfig(key: ConfigSetting): Promise<void> {
+		const category = CONFIG_SETTINGS[key];
+		if (category === "plugin-list" && this.settings[key]) await this.plugins.removeOwn();
+		this.settings[key] = false;
+		await this.excludesChanged();
+		if (category === "plugin-list") await this.plugins.listsArrived();
+		this.statusChanged();
+	}
+
+	/** What has to be put right before a sync looks at the files. */
+	private async prepareSync(): Promise<void> {
+		await this.plugins.beforeSync();
+		const engine = this.manager?.engine;
+		if (!engine || this.switchedOn.length === 0) return;
+		const categories = new Set(this.switchedOn);
+		this.switchedOn = [];
+		await engine.forget((path) => {
+			const category = categoryOf(path, this.manifest.id);
+			return category !== null && categories.has(category);
+		});
+		await engine.pullEverythingAgain();
 	}
 
 	get maxFileBytes(): number {
@@ -290,6 +418,11 @@ export default class DockerSyncPlugin extends Plugin {
 		for (const listener of this.listeners) listener();
 	}
 
+	/** Draws again what shows the state of the plugin, after something other than sync changed. */
+	refreshViews(): void {
+		this.statusChanged();
+	}
+
 	// Starting and stopping
 
 	/** Starts syncing if the device is set up. One start or stop runs at a time. */
@@ -307,7 +440,8 @@ export default class DockerSyncPlugin extends Plugin {
 			this.statusChanged();
 			try {
 				await this.symlinks.refresh();
-				await this.pruneStash();
+				await this.refreshStash(true);
+				await this.plugins.refresh();
 				const client = new ServerClient(obsidianHttp, this.settings.serverUrl, this.device.token);
 				this.client = client;
 				this.store = await IdbStore.open(this.device.databaseName);
@@ -324,8 +458,14 @@ export default class DockerSyncPlugin extends Plugin {
 					maxFileSize: () => this.maxFileBytes,
 					mayWrite: this.mayWrite,
 					replaceOnConflict: (path) => path.startsWith(CONFIG_PREFIX),
+					keepMine: (path) => this.keepMine.has(path),
+					// Removing a plugin takes its settings file along. That is not a deletion.
+					forgetWhenMissing: (path) => categoryOf(path, this.manifest.id) === "plugin-settings",
 					stash: (path, data) => this.stash(path, data),
-					beforeSync: () => this.saveOpenNotes(),
+					beforeSync: async () => {
+						await this.prepareSync();
+						await this.saveOpenNotes();
+					},
 					onStatus: () => this.statusChanged(),
 					onReport: (report) => this.onReport(report),
 					onShares: () => void this.shares.refresh(),
@@ -378,6 +518,7 @@ export default class DockerSyncPlugin extends Plugin {
 			this.account = account;
 			this.vaultInfo = vaultInfo;
 			void this.shares.refresh();
+			void this.loadDeviceNames().catch(() => undefined);
 			if (vaultInfo.label !== this.settings.vaultLabel) {
 				this.settings.vaultLabel = vaultInfo.label;
 				await this.saveSettings();
@@ -431,6 +572,7 @@ export default class DockerSyncPlugin extends Plugin {
 		if (!this.client) return;
 		const answer = await this.client.devices();
 		this.deviceNames = new Map(answer.devices.map((device) => [device.id, device.name]));
+		await this.plugins.dropSignedOut(answer.devices);
 	}
 
 	deviceName(id: number | null): string {
@@ -534,6 +676,8 @@ export default class DockerSyncPlugin extends Plugin {
 			new Notice("Syncing is paused.");
 			return;
 		}
+		// Asked for by hand: look at the settings folder now, not at what was last seen there.
+		this.fs.rescanConfig();
 		await this.manager.syncNow();
 	}
 
@@ -577,6 +721,7 @@ export default class DockerSyncPlugin extends Plugin {
 		this.lastWake = Date.now();
 		// Settings may have been changed while the app was in the background.
 		this.fs.rescanConfig();
+		if (this.watchesPlugins) void this.plugins.refresh();
 		this.manager?.wake();
 	}
 
@@ -590,14 +735,28 @@ export default class DockerSyncPlugin extends Plugin {
 		} else if (report.conflicts.length > 1) {
 			new Notice(`${report.conflicts.length} files were changed on two devices. Both versions were kept.`, 10_000);
 		}
-		const settings = report.changed.filter((path) => path.startsWith(CONFIG_PREFIX));
+		if (report.errors.length === 0) this.keepMine.clear();
+		else for (const path of report.sent) this.keepMine.delete(path);
+		// The lists of plugins are only shown: nothing has to be loaded again for them.
+		const isList = (path: string): boolean => categoryOf(path, this.manifest.id) === "plugin-list";
+		if (report.changed.some(isList)) void this.plugins.listsArrived();
+		// A plugin that is being installed starts with the settings that just arrived.
+		const starting = (path: string): boolean => {
+			const owner = settingsOwner(path.slice(CONFIG_PREFIX.length));
+			return owner !== null && this.plugins.installing.has(owner);
+		};
+		const settings = report.changed.filter((path) => path.startsWith(CONFIG_PREFIX) && !isList(path) && !starting(path));
 		if (settings.length > 0) {
 			this.log.add(`settings changed on another device: ${settings.map((path) => path.slice(CONFIG_PREFIX.length)).join(", ")}`);
 			this.askForReload();
 		}
 		if (report.replaced.length > 0) {
-			const names = report.replaced.map((path) => path.slice(path.lastIndexOf("/") + 1)).join(", ");
-			new Notice(`Settings changed on two devices. The other device's were taken for: ${names}. This device's are kept in the stash for a week.`, 15_000);
+			const names = report.replaced.map((path) => this.settingsFileName(path)).join(", ");
+			new Notice(
+				`Settings differed between this device and the server. The server's were taken for: ${names}. This device's are kept for a week and can be restored in the settings of Docker Sync.`,
+				15_000,
+			);
+			void this.refreshStash();
 		}
 		this.shares.afterSync(report.sent);
 		if (report.heldDeletes > 0 && !this.massDeleteOpen) {
@@ -609,14 +768,20 @@ export default class DockerSyncPlugin extends Plugin {
 	/** Notices settings changed on this device, which Obsidian has no event for. */
 	private async watchConfig(): Promise<void> {
 		if (!this.manager || this.settings.paused || activeDocument.visibilityState !== "visible") return;
-		if (await this.fs.configChanged()) this.manager.wake();
+		if (this.watchesPlugins) await this.plugins.refresh();
+		if (await this.fs.configChanged()) this.manager?.wake();
+	}
+
+	/** Whether what the plugin does depends on which community plugins are installed. */
+	private get watchesPlugins(): boolean {
+		return this.settings.syncPluginList || this.settings.syncPluginSettings;
 	}
 
 	/** Most settings only take effect when Obsidian starts, so the person is asked, once. */
-	private askForReload(): void {
+	private askForReload(text = "Settings changed on another device. Reload Obsidian to apply them."): void {
 		if (this.reloadNotice) return;
 		const fragment = createFragment((el) => {
-			el.createDiv({ text: "Settings changed on another device. Reload Obsidian to apply them." });
+			el.createDiv({ text });
 			const button = el.createEl("button", { text: "Reload now", cls: "mod-cta dockersync-notice-button" });
 			button.addEventListener("click", () => {
 				// Not part of the public API, so it may be missing.
@@ -676,36 +841,55 @@ export default class DockerSyncPlugin extends Plugin {
 
 	// Stash
 
-	private get stashDir(): string {
+	/** The folder that holds what sync replaced on this device, as a path in the vault. */
+	get stashDir(): string {
 		return `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/stash`;
 	}
 
-	/** Keeps a copy of a note that a merge is about to replace. */
+	private get stashFolder(): Stash {
+		this.stashStore ??= new Stash(this.app, this.stashDir);
+		return this.stashStore;
+	}
+
+	/** Keeps a copy of a file that sync is about to replace. */
 	private async stash(path: string, data: Bytes): Promise<void> {
-		const adapter = this.app.vault.adapter;
 		try {
-			if (!(await adapter.exists(this.stashDir))) await adapter.mkdir(this.stashDir);
-			const name = `${Date.now()} ${path.replace(/[\\/]/g, "__")}`;
-			const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-			await adapter.writeBinary(`${this.stashDir}/${name}`, copy);
-			this.log.detail(`kept a copy of ${path} in the stash before merging`);
+			await this.stashFolder.add(path, data);
+			this.log.detail(`kept a copy of ${path} in the stash before it was replaced`);
 		} catch (error) {
 			this.log.add(`could not stash ${path}: ${describe(error)}`);
 		}
 	}
 
-	private async pruneStash(): Promise<void> {
-		const adapter = this.app.vault.adapter;
+	/** Looks again at which replaced settings files are kept. */
+	async refreshStash(prune = false): Promise<void> {
 		try {
-			if (!(await adapter.exists(this.stashDir))) return;
-			const cutoff = Date.now() - STASH_DAYS * 24 * 60 * 60 * 1000;
-			for (const file of (await adapter.list(this.stashDir)).files) {
-				const name = file.slice(file.lastIndexOf("/") + 1);
-				const time = Number(name.split(" ")[0]);
-				if (Number.isFinite(time) && time < cutoff) await adapter.remove(file);
-			}
+			if (prune) await this.stashFolder.prune();
+			const kept = (await this.stashFolder.list()).filter((copy) => copy.path.startsWith(CONFIG_PREFIX));
+			const changed = kept.map((copy) => copy.name).join("\n") !== this.stashed.map((copy) => copy.name).join("\n");
+			this.stashed = kept;
+			if (changed) this.statusChanged();
 		} catch (error) {
-			this.log.detail(`could not tidy the stash: ${describe(error)}`);
+			this.log.detail(`could not look through the stash: ${describe(error)}`);
 		}
+	}
+
+	/**
+	 * Puts a replaced settings file back in place. What is there now takes
+	 * its place in the stash, so the step can be undone.
+	 */
+	async restoreStashed(copy: StashedFile): Promise<void> {
+		const data = await this.stashFolder.read(copy);
+		if (await this.fs.stat(copy.path)) {
+			const current = await this.fs.read(copy.path);
+			if (!sameBytes(current, data)) await this.stashFolder.add(copy.path, current);
+		}
+		await this.fs.write(copy.path, data);
+		await this.stashFolder.remove(copy);
+		this.log.add(`restored ${copy.path} from the stash`);
+		this.fs.rescanConfig();
+		this.manager?.wake();
+		await this.refreshStash();
+		this.askForReload("Settings were restored. Reload Obsidian to apply them.");
 	}
 }

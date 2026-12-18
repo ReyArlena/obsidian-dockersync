@@ -15,14 +15,28 @@ export interface Preview {
 	conflicts: string[];
 }
 
-export async function previewFirstSync(
+export function previewFirstSync(
+	fs: VaultFs,
+	remote: Remote,
+	keys: VaultKeys,
+	isExcluded: (path: string) => boolean = () => false,
+): Promise<Preview> {
+	return fs.list().then((files) => compare(files, fs, remote, keys, isExcluded));
+}
+
+/**
+ * How the given files of this device compare with what the server has.
+ * Files of the server that are excluded are left out.
+ */
+export async function compare(
+	files: { path: string; size: number }[],
 	fs: VaultFs,
 	remote: Remote,
 	keys: VaultKeys,
 	isExcluded: (path: string) => boolean = () => false,
 ): Promise<Preview> {
 	const local = new Map<string, { path: string; size: number }>();
-	for (const stat of await fs.list()) {
+	for (const stat of files) {
 		if (!isExcluded(stat.path)) local.set(await keys.pathTag(stat.path), stat);
 	}
 	const preview: Preview = { upload: 0, download: 0, same: 0, conflicts: [] };

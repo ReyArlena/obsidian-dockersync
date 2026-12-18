@@ -16,21 +16,29 @@ export type ConfigCategory =
 	| "core"
 	/** Themes and CSS snippets. */
 	| "appearance"
-	/** Which community plugins are installed and enabled, and their code. */
-	| "plugins"
 	/** The settings of community plugins. */
-	| "plugin-settings";
+	| "plugin-settings"
+	/** Which community plugins each device has: one file per device, kept by this plugin. */
+	| "plugin-list";
 
 export type ConfigChoice = Record<ConfigCategory, boolean>;
 
-/** Layout of the windows and panes: different on every device by nature. */
-const NEVER = new Set(["workspace.json", "workspace-mobile.json", "workspaces.json"]);
-/** Folders inside a plugin that are not part of the plugin as installed. */
-const NOT_PLUGIN_FILES = new Set(["node_modules", ".git", ".github", "src", "tests"]);
+/**
+ * Never synced. The layout of windows and panes is different on every
+ * device by nature, and which community plugins are switched on is for each
+ * device to decide.
+ */
+const NEVER = new Set(["workspace.json", "workspace-mobile.json", "workspaces.json", "community-plugins.json"]);
+
+/** The folder inside this plugin's own folder that holds the plugin lists of the devices. */
+export const LISTS_FOLDER = "devices";
 
 /**
  * The category of a file, from its path inside the settings folder. Null
  * means the file is never synced.
+ *
+ * Community plugins themselves are never synced: a device installs them
+ * from the community directory.
  */
 export function configCategory(relative: string, ownPluginId: string): ConfigCategory | null {
 	const parts = relative.split("/");
@@ -39,33 +47,45 @@ export function configCategory(relative: string, ownPluginId: string): ConfigCat
 
 	if (parts.length === 1) {
 		if (NEVER.has(first) || !first.endsWith(".json")) return null;
-		return first === "community-plugins.json" ? "plugins" : "core";
+		return "core";
 	}
 	if (first === "themes" || first === "snippets") return "appearance";
-	if (first === "plugins" && parts.length >= 3) {
-		// This plugin's own folder holds the device's settings and the stash.
-		if (parts[1] === ownPluginId) return null;
-		if (parts.slice(2).some((part) => NOT_PLUGIN_FILES.has(part))) return null;
-		return parts.length === 3 && parts[2] === "data.json" ? "plugin-settings" : "plugins";
+	if (first !== "plugins") return null;
+	if (parts[1] === ownPluginId) {
+		// The rest of this plugin's folder holds the device's settings and the stash.
+		return parts.length === 4 && parts[2] === LISTS_FOLDER ? "plugin-list" : null;
 	}
-	return null;
+	return parts.length === 3 && parts[2] === "data.json" ? "plugin-settings" : null;
+}
+
+/**
+ * The folder of the plugin a settings file belongs to, for a path inside
+ * the settings folder. Null for every other file.
+ */
+export function settingsOwner(relative: string): string | null {
+	const parts = relative.split("/");
+	return parts.length === 3 && parts[0] === "plugins" && parts[2] === "data.json" ? (parts[1] ?? null) : null;
 }
 
 /** The folders of the settings folder that have to be looked through for the chosen categories. */
 export function configFolders(choice: ConfigChoice): string[] {
 	const folders: string[] = [];
 	if (choice.appearance) folders.push("themes", "snippets");
-	if (choice.plugins || choice["plugin-settings"]) folders.push("plugins");
+	if (choice["plugin-settings"] || choice["plugin-list"]) folders.push("plugins");
 	return folders;
 }
 
 export function anyConfig(choice: ConfigChoice): boolean {
-	return choice.core || choice.appearance || choice.plugins || choice["plugin-settings"];
+	return choice.core || choice.appearance || choice["plugin-settings"] || choice["plugin-list"];
+}
+
+/** The category of a synced path, or null if it is not a settings file that can be synced. */
+export function categoryOf(path: string, ownPluginId: string): ConfigCategory | null {
+	return path.startsWith(CONFIG_PREFIX) ? configCategory(path.slice(CONFIG_PREFIX.length), ownPluginId) : null;
 }
 
 /** Whether a synced path is a settings file that this device syncs. Other settings files are left out. */
 export function configSynced(path: string, choice: ConfigChoice, ownPluginId: string): boolean {
-	if (!path.startsWith(CONFIG_PREFIX)) return false;
-	const category = configCategory(path.slice(CONFIG_PREFIX.length), ownPluginId);
+	const category = categoryOf(path, ownPluginId);
 	return category !== null && choice[category];
 }
