@@ -82,8 +82,8 @@ The sign-in of a device and the key of the vault are kept in Obsidian's keychain
 settings file. On a system without a secret store, Obsidian keeps its keychain unencrypted and tells
 you so. Your notes are in plain files on the same device either way.
 
-Not synced: the `.obsidian` folder (planned), empty folders, symbolic links unless you switch them on,
-and whatever is on the exclude list of the device. Requires Obsidian 1.13 or later.
+Not synced: empty folders, symbolic links unless you switch them on, and whatever is on the exclude list
+of the device. Requires Obsidian 1.13 or later.
 
 ## Development
 
