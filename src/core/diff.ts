@@ -72,3 +72,38 @@ export function diffStat(lines: DiffLine[]): { added: number; removed: number } 
 	}
 	return { added, removed };
 }
+
+/** A stretch of two versions of a text: lines both have, or lines in which they differ. */
+export type MergeBlock = { kind: "same"; lines: string[] } | { kind: "differs"; mine: string[]; theirs: string[] };
+
+/** Which lines of a differing stretch go into the merged text. */
+export type MergeChoice = "mine" | "theirs" | "both";
+
+/** Two versions of a text as stretches that are the same and stretches that differ. */
+export function mergeBlocks(mine: string, theirs: string): MergeBlock[] {
+	const blocks: MergeBlock[] = [];
+	for (const part of diffComm(split(theirs), split(mine))) {
+		if (part.common) blocks.push({ kind: "same", lines: part.common });
+		else blocks.push({ kind: "differs", theirs: part.buffer1, mine: part.buffer2 });
+	}
+	return blocks;
+}
+
+/**
+ * The text that results from taking the chosen lines of each differing
+ * stretch, in order. With `ending` the text ends with a line ending.
+ */
+export function assemble(blocks: MergeBlock[], choices: MergeChoice[], ending: boolean): string {
+	const lines: string[] = [];
+	let differing = 0;
+	for (const block of blocks) {
+		if (block.kind === "same") {
+			lines.push(...block.lines);
+			continue;
+		}
+		const choice = choices[differing++] ?? "theirs";
+		if (choice !== "theirs") lines.push(...block.mine);
+		if (choice !== "mine") lines.push(...block.theirs);
+	}
+	return lines.length > 0 && ending ? `${lines.join("\n")}\n` : lines.join("\n");
+}
