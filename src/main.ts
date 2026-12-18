@@ -590,7 +590,7 @@ export default class DockerSyncPlugin extends Plugin {
 	/** Moves a file to the trash, as a deletion that syncs like any other. */
 	async trash(path: string): Promise<void> {
 		const file = this.app.vault.getFileByPath(path);
-		if (file) await this.app.fileManager.trashFile(file);
+		if (file) await this.fs.discard(file);
 		this.manager?.noteChange(path);
 	}
 

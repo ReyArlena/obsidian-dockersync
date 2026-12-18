@@ -2,7 +2,7 @@
 // API, so Obsidian's own picture of the vault stays right. Files Obsidian
 // does not show (names that start with a dot) go through the adapter.
 
-import { App, TFolder } from "obsidian";
+import { App, TAbstractFile, TFolder } from "obsidian";
 
 import { anyConfig, ConfigChoice, configCategory, configFolders, CONFIG_PREFIX } from "../app/config-files";
 import { Bytes, toBytes } from "../crypto/bytes";
@@ -212,13 +212,25 @@ export class ObsidianFs implements VaultFs {
 		const { vault } = this.app;
 		const file = vault.getFileByPath(local);
 		if (file) {
-			// Follows the "Deleted files" setting: system trash, .trash or for ever.
-			await this.app.fileManager.trashFile(file);
+			await this.discard(file);
 		} else if (await vault.adapter.exists(local)) {
 			if (!(await vault.adapter.trashSystem(local))) await vault.adapter.trashLocal(local);
 		}
 		this.updateConfig(path, null);
 		await this.removeEmptyFolders(parentOf(local), local);
+	}
+
+	/**
+	 * Removes a file or folder Obsidian shows, in the way the person chose
+	 * under "Deleted files": system trash, the vault's trash folder or for
+	 * good. The system's trash is not available everywhere. Where moving
+	 * something there fails, it goes to the vault's trash folder instead: left
+	 * in place it would be taken for a new file and sent to every device.
+	 */
+	async discard(file: TAbstractFile): Promise<void> {
+		await this.app.fileManager.trashFile(file);
+		const { adapter } = this.app.vault;
+		if (await adapter.exists(file.path)) await adapter.trashLocal(file.path);
 	}
 
 	async rename(from: string, to: string): Promise<void> {
@@ -276,7 +288,7 @@ export class ObsidianFs implements VaultFs {
 				// Files Obsidian does not show count too: the folder has to be empty on disk.
 				const onDisk = await this.app.vault.adapter.list(current);
 				if (onDisk.folders.length > 0 || onDisk.files.some((file) => file !== removed)) return;
-				await this.app.fileManager.trashFile(folder);
+				await this.discard(folder);
 			} catch {
 				return;
 			}
