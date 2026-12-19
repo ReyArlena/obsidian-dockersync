@@ -28,6 +28,8 @@ export class SetupModal extends Modal {
 	private accountKey = "";
 	private deviceName: string;
 	private deviceId: number | null = null;
+	/** The device name the person was told is in use already. Connecting with it again keeps it. */
+	private nameInUse: string | null = null;
 	private vault: { id: string; label: string; key: Uint8Array<ArrayBuffer> } | null = null;
 	private finished = false;
 	private errorEl: HTMLElement | null = null;
@@ -151,7 +153,17 @@ export class SetupModal extends Modal {
 		}
 		const client = new ServerClient(obsidianHttp, server);
 		await client.info();
-		const signed = await client.signIn(user, this.accountKey.trim(), deviceName);
+		let signed;
+		try {
+			signed = await client.signIn(user, this.accountKey.trim(), deviceName, this.nameInUse === deviceName);
+		} catch (error) {
+			if (!(error instanceof ApiError) || error.code !== "device_name_taken") throw error;
+			this.nameInUse = deviceName;
+			this.fail(
+				`Another of your devices is already called "${deviceName}". Give this one a different name so you can tell them apart, or press Connect again to use it anyway.`,
+			);
+			return;
+		}
 		this.accountKey = "";
 		this.client = client;
 		this.deviceId = signed.device_id;

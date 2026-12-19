@@ -180,11 +180,17 @@ export class ServerClient {
 	}
 
 	/** Signs this device in with the account key and keeps the token it gets. */
-	async signIn(user: string, accountKey: string, deviceName: string): Promise<SignedIn> {
+	/**
+	 * Signs this device in. If another device of the user is signed in with the same name the server
+	 * refuses with `device_name_taken`, so the person can choose another: the name is how devices are
+	 * told apart. `allowSameName` signs in with it anyway.
+	 */
+	async signIn(user: string, accountKey: string, deviceName: string, allowSameName = false): Promise<SignedIn> {
 		const signed = await this.json<SignedIn>("POST", "/devices", {
 			user,
 			account_key: accountKey,
 			device_name: deviceName,
+			...(allowSameName ? { allow_same_name: true } : {}),
 		});
 		this.token = signed.token;
 		return signed;

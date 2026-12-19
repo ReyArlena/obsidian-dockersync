@@ -39,7 +39,7 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 
 	async function signedIn(device: string): Promise<ServerClient> {
 		const client = new ServerClient(fetchHttp, server.url);
-		await client.signIn("rey", accountKey, device);
+		await client.signIn("rey", accountKey, device, true);
 		return client;
 	}
 
@@ -100,6 +100,20 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 		expect(devices.find((device) => device.id === current)?.name).toBe("Laptop");
 		await client.signOutDevice(current);
 		await expect(client.me()).rejects.toMatchObject({ signedOut: true });
+	});
+
+	test("a device name that another device has is pointed out", async () => {
+		const key = server.addUser("sam");
+		const first = new ServerClient(fetchHttp, server.url);
+		await first.signIn("sam", key, "Computer");
+
+		const second = new ServerClient(fetchHttp, server.url);
+		await expect(second.signIn("sam", key, "computer")).rejects.toMatchObject({ status: 409, code: "device_name_taken" });
+		expect((await first.devices()).devices).toHaveLength(1);
+
+		// The person may want it anyway.
+		await second.signIn("sam", key, "computer", true);
+		expect((await first.devices()).devices.map((device) => device.name)).toEqual(["Computer", "computer"]);
 	});
 
 	test("vaults: create, list, change, delete", async () => {

@@ -39,7 +39,7 @@ describe.skipIf(!HAVE_SERVER)("sync manager", () => {
 
 	async function newVault(): Promise<{ id: string; key: Uint8Array<ArrayBuffer> }> {
 		const client = new ServerClient(fetchHttp, server.url);
-		await client.signIn("rey", accountKey, "Setup");
+		await client.signIn("rey", accountKey, "Setup", true);
 		const id = newId();
 		const key = randomBytes(32);
 		await client.createVault(id, "Notes", await wrapKey(key, "some words to wrap the key with", id, { m: 256, t: 1, p: 1 }));
@@ -50,7 +50,7 @@ describe.skipIf(!HAVE_SERVER)("sync manager", () => {
 		const net = { down: false };
 		const http: Http = (request) => (net.down ? Promise.reject(new Error("network is down")) : fetchHttp(request));
 		const client = new ServerClient(http, server.url);
-		const signed = await client.signIn("rey", accountKey, name);
+		const signed = await client.signIn("rey", accountKey, name, true);
 		const fs = new MemoryFs(clock);
 		const store = new MemoryStore();
 		const statuses: Status[] = [];

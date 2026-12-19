@@ -17,6 +17,8 @@ All notable changes to Docker Sync are documented here. The format follows
   by itself.
 - Setup on a device: sign in with an account key, create or join a vault, and
   a preview of the first sync before anything is changed.
+- Setup points out a device name that another of your devices has already,
+  and asks for another. Connecting again keeps the name.
 - Sync status in the status bar and the ribbon, with a status page.
 - Syncing as you type, with changes from other devices arriving in the open
   note.

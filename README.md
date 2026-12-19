@@ -23,7 +23,9 @@ server cannot recover it for you.
 
 1. Create a user on the server: `dockersync user add <name>`. It prints an account key.
 2. In Obsidian, run the command "Set up this device" and enter the server address, the user name and
-   the account key.
+   the account key. Give the device a name of its own: it is how your devices are told apart in the
+   device list, in the history of a note and in the names of conflict copies. Setup says so if
+   another of your devices has the name already.
 3. On your first device, create a vault and save the passphrase that is shown. On every other device,
    join that vault and enter the passphrase.
 4. Look at what the first sync will do, and start it. Nothing is deleted by the first sync.
