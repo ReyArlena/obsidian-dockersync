@@ -6,6 +6,8 @@ All notable changes to Docker Sync are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
 ### Added
 
 - End-to-end encrypted sync with a server you host yourself. A six-word

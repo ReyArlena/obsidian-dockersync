@@ -2,8 +2,6 @@
 
 Sync your [Obsidian](https://obsidian.md) vault with a server you host yourself, in one Docker container.
 
-Work in progress. There is no release yet.
-
 - **End-to-end encrypted.** Notes, file names and keys never leave your devices unencrypted. The server
   stores data it cannot read.
 - **Live.** Changes show up on your other devices within seconds.
