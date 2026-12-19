@@ -116,6 +116,22 @@ describe.skipIf(!HAVE_SERVER)("against the real server", () => {
 		expect((await first.devices()).devices.map((device) => device.name)).toEqual(["Computer", "computer"]);
 	});
 
+	test("wrong account keys lock sign-in, and the answer says for how long", async () => {
+		const key = server.addUser("kim");
+		const client = new ServerClient(fetchHttp, server.url);
+		for (let attempt = 0; attempt < 3; attempt++) {
+			await expect(client.signIn("kim", "dsk_wrong", "Laptop")).rejects.toMatchObject({ code: "bad_credentials", retryAfter: null });
+		}
+		const locked: unknown = await client.signIn("kim", key, "Laptop").catch((error: unknown) => error);
+		expect(locked).toMatchObject({ status: 429, code: "rate_limited" });
+		const wait = (locked as ApiError).retryAfter ?? 0;
+		expect(wait).toBeGreaterThan(0);
+		expect(wait).toBeLessThanOrEqual(60);
+
+		// Another user signs in as before.
+		await signedIn("Tablet");
+	});
+
 	test("vaults: create, list, change, delete", async () => {
 		const client = await signedIn("Laptop");
 		const vault = await newVault(client);

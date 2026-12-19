@@ -19,6 +19,8 @@ All notable changes to Docker Sync are documented here. The format follows
   a preview of the first sync before anything is changed.
 - Setup points out a device name that another of your devices has already,
   and asks for another. Connecting again keeps the name.
+- After too many wrong account keys, setup says how long the server asks to
+  wait.
 - Sync status in the status bar and the ribbon, with a status page.
 - Syncing as you type, with changes from other devices arriving in the open
   note.

@@ -22,6 +22,8 @@ export class ApiError extends Error {
 		readonly status: number,
 		readonly code: string,
 		message: string,
+		/** In how many seconds it is worth trying again, when the server says so. */
+		readonly retryAfter: number | null = null,
 	) {
 		super(message);
 		this.name = "ApiError";
@@ -257,9 +259,10 @@ export class ServerClient {
 
 function errorFrom(response: HttpResponse): Error {
 	try {
-		const parsed = JSON.parse(fromUtf8(new Uint8Array(response.body))) as { error?: { code?: string; message?: string } };
+		const parsed = JSON.parse(fromUtf8(new Uint8Array(response.body))) as { error?: { code?: string; message?: string; retry_after?: unknown } };
 		if (parsed.error?.code) {
-			return new ApiError(response.status, parsed.error.code, parsed.error.message ?? parsed.error.code);
+			const wait = parsed.error.retry_after;
+			return new ApiError(response.status, parsed.error.code, parsed.error.message ?? parsed.error.code, typeof wait === "number" ? wait : null);
 		}
 	} catch {
 		// Not from the server itself: a proxy in between, or something else at this address.

@@ -11,12 +11,14 @@ import { generatePassphrase, passphraseProblem } from "../../crypto/passphrase";
 import type DockerSyncPlugin from "../../main";
 import { ApiError, ServerClient, VaultInfo } from "../../transport/client";
 import { obsidianHttp } from "../http";
-import { count } from "./text";
+import { count, waitText } from "./text";
 
 function describe(error: unknown): string {
 	if (error instanceof ApiError) {
 		if (error.code === "bad_credentials") return "Wrong user name or account key.";
-		if (error.code === "rate_limited") return "Too many wrong attempts. Try again in 15 minutes.";
+		if (error.code === "rate_limited") {
+			return `Too many wrong account keys for this user name. Try again in ${waitText(error.retryAfter)}.`;
+		}
 	}
 	return error instanceof Error ? error.message : String(error);
 }

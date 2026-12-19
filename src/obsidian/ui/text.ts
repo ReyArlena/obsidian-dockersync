@@ -30,6 +30,13 @@ export function count(amount: number, one: string, many: string): string {
 	return amount === 1 ? `1 ${one}` : `${amount} ${many}`;
 }
 
+/** How long the server asks to wait before trying again, as people say it: "40 seconds", "16 minutes". */
+export function waitText(seconds: number | null): string {
+	if (seconds === null) return "a while";
+	if (seconds < 60) return count(Math.max(1, Math.ceil(seconds)), "second", "seconds");
+	return count(Math.ceil(seconds / 60), "minute", "minutes");
+}
+
 export function bytes(amount: number): string {
 	if (amount < 1024) return `${amount} B`;
 	const units = ["KiB", "MiB", "GiB", "TiB"];
