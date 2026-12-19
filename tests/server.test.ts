@@ -19,7 +19,7 @@ const FAST_KDF = { m: 256, t: 1, p: 1 };
 
 test("server addresses are completed", () => {
 	expect(apiBase("sync.example.com")).toBe("https://sync.example.com/api/v1");
-	expect(apiBase(" http://192.0.2.10:8080/ ")).toBe("http://192.0.2.10:8080/api/v1");
+	expect(apiBase(" http://192.0.2.10:8470/ ")).toBe("http://192.0.2.10:8470/api/v1");
 	expect(apiBase("https://example.com/sync/")).toBe("https://example.com/sync/api/v1");
 	expect(apiBase("https://example.com/api/v1")).toBe("https://example.com/api/v1");
 });
