@@ -792,12 +792,100 @@ describe("safety", () => {
 
 	test("a path that may not be written is left alone", async () => {
 		const { world, a, b } = await pair({ "a.md": "one\n" });
-		b.mayWrite = (path) => !path.startsWith("Linked/");
+		b.maySync = (path) => !path.startsWith("Linked/");
 		a.fs.put("Linked/inside.md", "would go through a link on the phone\n");
 		a.fs.put("normal.md", "fine\n");
 		await world.settle();
 		expect(b.fs.snapshot()).toEqual({ "a.md": "one\n", "normal.md": "fine\n" });
 		// And nothing is deleted elsewhere because of it.
 		expect(a.fs.text("Linked/inside.md")).toBe("would go through a link on the phone\n");
+	});
+
+	test("what is behind a path that may no longer be touched is not sent, and what is missing there is no deletion", async () => {
+		const files: Record<string, string> = { "c.md": "three\n" };
+		for (let i = 0; i < 24; i++) files[`Linked/${i}.md`] = `note ${i}\n`;
+		const { world, a, b } = await pair(files);
+		// The folder was swapped for a link on the phone, and other files are behind the same names.
+		b.maySync = (path) => !path.startsWith("Linked/");
+		b.fs.put("Linked/0.md", "from behind the link\n");
+		b.fs.put("Linked/new.md", "also from behind the link\n");
+		for (let i = 1; i < 24; i++) b.fs.delete(`Linked/${i}.md`);
+		// Not held back as a large deletion either: there is no deletion.
+		expect(await b.syncClean()).toMatchObject({ pushed: 0, heldDeletes: 0 });
+		await world.settle();
+		expect(a.fs.snapshot()).toEqual(files);
+		expect(a.fs.trash).toEqual([]);
+		expect(world.server.files.size).toBe(25);
+	});
+
+	test("changes from elsewhere are not written where the path may no longer be touched", async () => {
+		const { world, a, b } = await pair({ "Linked/a.md": "one\n", "Linked/b.md": "two\n", "c.md": "three\n" });
+		b.maySync = (path) => !path.startsWith("Linked/");
+		a.fs.put("Linked/a.md", "edited\n");
+		a.fs.delete("Linked/b.md");
+		a.fs.move("c.md", "renamed.md");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "Linked/a.md": "one\n", "Linked/b.md": "two\n", "renamed.md": "three\n" });
+		expect(b.fs.trash).toEqual([]);
+	});
+
+	test("files that are missing are not brought back to where the path may not be touched", async () => {
+		const { a } = await pair({ "Linked/a.md": "one\n", "b.md": "two\n" });
+		a.maySync = (path) => !path.startsWith("Linked/");
+		a.fs.delete("Linked/a.md");
+		a.fs.delete("b.md");
+		expect(await a.engine.restoreMissing()).toBe(1);
+		expect(a.fs.snapshot()).toEqual({ "b.md": "two\n" });
+	});
+
+	test("files that were out of reach are looked at again: one that is gone comes back, one that is there is compared", async () => {
+		const { world, a, b } = await pair({ "Linked/gone.md": "one\n", "Linked/same.md": "two\n", "Linked/mine.md": "first\n\nsecond\n\nthird\n", "c.md": "four\n" });
+		b.isExcluded = (path) => path.startsWith("Linked/");
+		b.fs.delete("Linked/gone.md");
+		b.fs.delete("c.md");
+		// Changed here without a new time or size, as when Obsidian has not noticed the change.
+		const mine = b.fs.files.get("Linked/mine.md")!;
+		b.fs.files.set("Linked/mine.md", { data: new TextEncoder().encode("FIRST\n\nsecond\n\nthird\n"), mtime: mine.mtime });
+		a.fs.put("Linked/same.md", "two, edited\n");
+		a.fs.put("Linked/mine.md", "first\n\nsecond\n\nTHIRD\n");
+		await world.settle();
+
+		b.isExcluded = undefined;
+		await b.engine.lookAgain(
+			(path) => path.startsWith("Linked/"),
+			(path) => Promise.resolve(!b.fs.files.has(path)),
+		);
+		await b.engine.pullEverythingAgain();
+		await world.settle();
+		const all = { "Linked/gone.md": "one\n", "Linked/same.md": "two, edited\n", "Linked/mine.md": "FIRST\n\nsecond\n\nTHIRD\n" };
+		// What is gone from there is back, the change made here is merged, and
+		// the file that was deleted where it was in reach is deleted.
+		expect(b.fs.snapshot()).toEqual(all);
+		expect(a.fs.snapshot()).toEqual(all);
+		expect(b.copies()).toEqual([]);
+	});
+
+	test("a file moved elsewhere to where this device may not write is gone here", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n", "b.md": "two\n" });
+		b.maySync = (path) => !path.startsWith("Linked/");
+		a.fs.move("a.md", "Linked/a.md");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "b.md": "two\n" });
+		expect(b.fs.trash).toEqual(["a.md"]);
+		// It stays where it was moved to on the other device.
+		expect(a.fs.snapshot()).toEqual({ "Linked/a.md": "one\n", "b.md": "two\n" });
+	});
+
+	test("a file moved elsewhere to where this device may not write stays here if it was edited here", async () => {
+		const { world, a, b } = await pair({ "a.md": "one\n" });
+		b.maySync = (path) => !path.startsWith("Linked/");
+		a.fs.move("a.md", "Linked/a.md");
+		b.fs.put("a.md", "one, edited on the phone\n");
+		await world.settle();
+		expect(b.fs.snapshot()).toEqual({ "a.md": "one, edited on the phone\n" });
+		expect(b.fs.trash).toEqual([]);
+		// The edit reaches the other device as a file of its own.
+		expect(a.fs.snapshot()).toEqual({ "Linked/a.md": "one\n", "a.md": "one, edited on the phone\n" });
+		expect(world.server.files.size).toBe(2);
 	});
 });

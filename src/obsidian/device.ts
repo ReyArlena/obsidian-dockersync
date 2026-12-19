@@ -11,6 +11,8 @@ interface DeviceInfo {
 	stateId: string;
 	deviceName: string;
 	deviceId: number | null;
+	/** The symbolic links found in this copy of the vault. A folder ends in a slash. */
+	links: string[];
 }
 
 const KEY = "dockersync-device";
@@ -27,6 +29,7 @@ export class DeviceStore {
 			stateId: typeof saved?.stateId === "string" ? saved.stateId : toHex(randomBytes(8)),
 			deviceName: typeof saved?.deviceName === "string" ? saved.deviceName : defaultName,
 			deviceId: typeof saved?.deviceId === "number" ? saved.deviceId : null,
+			links: Array.isArray(saved?.links) ? saved.links.filter((link): link is string => typeof link === "string") : [],
 		};
 		if (!saved?.stateId) this.save();
 	}
@@ -54,6 +57,15 @@ export class DeviceStore {
 
 	set deviceId(id: number | null) {
 		this.info.deviceId = id;
+		this.save();
+	}
+
+	get links(): string[] {
+		return this.info.links;
+	}
+
+	set links(links: string[]) {
+		this.info.links = links;
 		this.save();
 	}
 

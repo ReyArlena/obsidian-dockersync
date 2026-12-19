@@ -34,8 +34,8 @@ interface PluginInternals {
 	internalPlugins?: { plugins?: Record<string, { enabled?: boolean; instance?: { onExternalSettingsChange?: unknown } } | undefined> };
 }
 
-/** Obsidian tells whoever listens about every file that changed on disk, hidden ones too. Not in the typings. */
-type RawEvents = Events & { on(name: "raw", callback: (path: string) => void): EventRef };
+/** Obsidian tells whoever listens about every path that changed on disk, hidden ones and folders too. Not in the typings. */
+export type RawEvents = Events & { on(name: "raw", callback: (path: string) => void): EventRef };
 
 export class Unloaded {
 	private files = new Map<string, Written>();

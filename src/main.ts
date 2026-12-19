@@ -1,6 +1,7 @@
 import { Menu, Modal, Notice, Platform, Plugin, TAbstractFile, TextFileView, TFile } from "obsidian";
 
 import { categoryOf, ConfigCategory, ConfigChoice, CONFIG_PREFIX, settingsOwner } from "./app/config-files";
+import { LinkIndex, linkName, settleLinks } from "./app/links";
 import { SyncLog } from "./app/log";
 import { Status, SyncManager } from "./app/manager";
 import { SyncReport } from "./core/engine";
@@ -14,8 +15,8 @@ import { PluginLists } from "./obsidian/plugins";
 import { DEFAULT_SETTINGS, FIXED_EXCLUDES, readSettings, Settings } from "./obsidian/settings";
 import { Stash } from "./obsidian/stash";
 import { IdbStore } from "./obsidian/state-db";
-import { SymlinkIndex } from "./obsidian/symlinks";
-import { Unloaded } from "./obsidian/unloaded";
+import { linkSource } from "./obsidian/symlinks";
+import { RawEvents, Unloaded } from "./obsidian/unloaded";
 import { confirm } from "./obsidian/ui/confirm";
 import { ConflictsModal } from "./obsidian/ui/conflicts-modal";
 import { DeletedModal } from "./obsidian/ui/deleted-modal";
@@ -69,22 +70,20 @@ export type Side = "mine" | "theirs";
 
 /** How often the settings folder is looked through for changes made on this device. */
 const CONFIG_WATCH_EVERY = 30_000;
+/** How long after a folder changed on disk the folders are looked through for links. */
+const LINK_LOOK_DELAY = 1500;
+/** How often the folders are looked through for links without any sign of a change. */
+const LINK_LOOK_EVERY = 5 * 60_000;
 
 export default class DockerSyncPlugin extends Plugin {
 	settings: Settings = { ...DEFAULT_SETTINGS };
 	device!: DeviceStore;
 	readonly log = new SyncLog();
-	readonly symlinks = new SymlinkIndex(this.app);
+	readonly symlinks = new LinkIndex(linkSource(this.app));
 	readonly fs = new ObsidianFs(this.app, {
 		choice: () => this.configChoice,
 		ownPluginId: this.manifest.id,
-		skipLink: async (path) => {
-			// A link is one whether it is to a file or to a folder. Which toggle
-			// applies is decided by what it is seen as afterwards.
-			const stat = await this.app.vault.adapter.stat(path);
-			await this.symlinks.probe(path, stat?.type === "folder" ? "folder" : "file");
-			return this.symlinks.skipped(path);
-		},
+		skipLink: (path, kind) => this.symlinks.probe(path, kind),
 		wrote: (path, stat) => this.unloaded.wrote(path, stat),
 	});
 
@@ -116,10 +115,13 @@ export default class DockerSyncPlugin extends Plugin {
 	/** Notes the plugin is saving itself right before a sync. */
 	private saving = new Set<string>();
 	private stashStore: Stash | null = null;
+	private linkLook: number | null = null;
+	private linksLooked = 0;
 
 	async onload(): Promise<void> {
 		this.settings = readSettings(await this.loadData());
 		this.device = new DeviceStore(this.app, defaultDeviceName());
+		this.symlinks.seed(this.device.links);
 		this.log.debug = this.settings.debugLog;
 		this.applyExcludes();
 		this.unloaded.start();
@@ -222,6 +224,7 @@ export default class DockerSyncPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("modify", (file) => this.onModify(file)));
 		this.registerEvent(this.app.vault.on("delete", (file) => this.onDelete(file)));
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onRename(file, oldPath)));
+		this.registerEvent((this.app.vault as unknown as RawEvents).on("raw", (path) => this.onDiskChange(path)));
 		// Typing counts as a change right away, without waiting for Obsidian to save the note.
 		this.registerEvent(
 			this.app.workspace.on("editor-change", (_editor, info) => {
@@ -244,6 +247,8 @@ export default class DockerSyncPlugin extends Plugin {
 		for (const modal of [...this.modals]) modal.close();
 		this.reloadNotice?.hide();
 		this.reloadNotice = null;
+		if (this.linkLook !== null) window.clearTimeout(this.linkLook);
+		this.linkLook = null;
 		this.manager?.stop();
 		this.manager = null;
 		this.store?.close();
@@ -263,8 +268,6 @@ export default class DockerSyncPlugin extends Plugin {
 
 	private applyExcludes(): void {
 		this.userExcludes = excludeMatcher(this.settings.excludes.split("\n"));
-		this.symlinks.syncFolders = this.settings.syncSymlinkedFolders;
-		this.symlinks.syncFiles = this.settings.syncSymlinkedFiles;
 	}
 
 	/** The parts of Obsidian's settings folder that this device syncs. */
@@ -296,14 +299,65 @@ export default class DockerSyncPlugin extends Plugin {
 		return this.fixedExcludes(path) || this.userExcludes(path) || this.symlinks.skipped(path);
 	}
 
-	/** Looks whether a path leads through a link, right before something is written there. */
-	private mayWrite = async (path: string): Promise<boolean> => {
-		const local = this.fs.local(path);
-		await this.symlinks.check(local);
-		return !this.symlinks.skipped(local);
-	};
+	/**
+	 * Looks whether a path is a symbolic link or leads through one, right
+	 * before sync does anything there. Not from what was seen earlier: a
+	 * folder can be swapped for a link at any time.
+	 */
+	private maySync = async (path: string): Promise<boolean> => !(await this.symlinks.check(this.fs.local(path)));
 
-	/** After the exclude list or the symlink switches changed. */
+	/**
+	 * Something changed on disk. A folder that is swapped for a link, or a
+	 * link for a folder, shows in no other way when the same files are behind
+	 * it: no file is created, changed or removed as far as Obsidian can tell.
+	 */
+	private onDiskChange(path: unknown): void {
+		if (typeof path !== "string" || !this.manager || !this.symlinks.available) return;
+		// The settings folder changes all the time. Links in it are found when it is looked through.
+		if (path.split("/").some((part) => part.startsWith("."))) return;
+		if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) return;
+		this.symlinks.touched();
+		if (this.linkLook !== null) return;
+		this.linkLook = window.setTimeout(() => {
+			this.linkLook = null;
+			void this.lookForLinks();
+		}, LINK_LOOK_DELAY);
+	}
+
+	private async lookForLinks(): Promise<void> {
+		await this.symlinks.recheck();
+		// The sync that follows stops syncing what is in a new link, and tells the person.
+		if (this.symlinks.pending) this.manager?.wake();
+	}
+
+	/** Keeps up with links that came or went, and tells the person what that means. */
+	private async settleLinks(look: boolean): Promise<void> {
+		const engine = this.manager?.engine;
+		if (!engine || !this.symlinks.available) return;
+		if (look) {
+			// Now and then without a sign of a change too: not every swap is reported.
+			const now = Date.now();
+			if (now - this.linksLooked > LINK_LOOK_EVERY) {
+				this.linksLooked = now;
+				this.symlinks.touched();
+			}
+			await this.symlinks.recheck();
+		}
+		const settled = await settleLinks(this.symlinks, engine, (path) => this.fs.local(path));
+		if (!settled) return;
+		this.device.links = this.symlinks.known;
+		for (const link of settled.found) this.log.add(`${linkName(link)} is a symbolic link and is not synced`);
+		for (const link of settled.stopped) {
+			new Notice(
+				`"${linkName(link)}" is a symbolic link now and is no longer synced on this device. Nothing was removed from the server or from your other devices.`,
+				20_000,
+			);
+		}
+		for (const link of settled.freed) this.log.add(`${linkName(link)} is not a symbolic link any more and is synced again`);
+		if (settled.freed.length > 0) this.fs.rescanConfig();
+	}
+
+	/** After the exclude list changed, or which settings are synced. */
 	async excludesChanged(): Promise<void> {
 		this.applyExcludes();
 		this.fs.rescanConfig();
@@ -399,7 +453,7 @@ export default class DockerSyncPlugin extends Plugin {
 					timers: window,
 					isExcluded: this.isExcluded,
 					maxFileSize: () => this.maxFileBytes,
-					mayWrite: this.mayWrite,
+					maySync: this.maySync,
 					// No two devices write the same list of plugins, so those never wait for a decision.
 					holdOnConflict: (path) => path.startsWith(CONFIG_PREFIX) && !this.isList(path),
 					holdEdit: (path) => this.unloaded.changedSince(path),
@@ -408,10 +462,15 @@ export default class DockerSyncPlugin extends Plugin {
 					forgetWhenMissing: (path) => categoryOf(path, this.manifest.id) === "plugin-settings",
 					stash: (path, data) => this.stash(path, data),
 					beforeSync: async () => {
+						await this.settleLinks(true);
 						await this.plugins.beforeSync();
 						await this.saveOpenNotes();
 					},
-					afterSync: () => this.plugins.afterSync(),
+					afterSync: async () => {
+						await this.plugins.afterSync();
+						// A link that the sync itself came across.
+						await this.settleLinks(false);
+					},
 					onStatus: () => this.statusChanged(),
 					onReport: (report) => this.onReport(report),
 					onShares: () => void this.shares.refresh(),
@@ -667,6 +726,7 @@ export default class DockerSyncPlugin extends Plugin {
 		this.lastWake = Date.now();
 		// Settings may have been changed while the app was in the background.
 		this.fs.rescanConfig();
+		this.symlinks.touched();
 		if (this.manager) void this.plugins.refresh();
 		this.manager?.wake();
 	}
@@ -804,6 +864,8 @@ export default class DockerSyncPlugin extends Plugin {
 		// Vault events
 
 	private onCreate(file: TAbstractFile): void {
+		// Folders count too: swapping one for a link shows as it going and coming.
+		this.symlinks.touched();
 		if (!(file instanceof TFile) || !this.manager || this.fs.wroteIt(file.path, file.stat.mtime)) return;
 		const path = file.path;
 		// A new file may be a link, which has to be known before it is synced.
@@ -818,11 +880,13 @@ export default class DockerSyncPlugin extends Plugin {
 	}
 
 	private onDelete(file: TAbstractFile): void {
+		this.symlinks.touched();
 		if (!(file instanceof TFile) || this.fs.removedIt(file.path)) return;
 		this.manager?.noteChange(file.path);
 	}
 
 	private onRename(file: TAbstractFile, oldPath: string): void {
+		this.symlinks.touched();
 		if (!(file instanceof TFile) || this.fs.renamedIt(file.path)) return;
 		this.manager?.noteRename(oldPath, file.path);
 	}

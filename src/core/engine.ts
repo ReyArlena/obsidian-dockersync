@@ -39,12 +39,13 @@ export interface EngineOptions {
 	/** Largest encrypted file in bytes that is uploaded, asked for every upload. */
 	maxFileSize?: () => number | undefined;
 	/**
-	 * Asked right before a file from the server is written to a path that
-	 * holds no synced file yet. False leaves the file out, like an excluded
-	 * one. For what can only be found out by looking, such as a path that
-	 * leads through a symbolic link.
+	 * Asked right before the engine does something with a path: sends the
+	 * file that is there or its deletion, or writes, renames or removes
+	 * there. False leaves the path alone on both sides, like an excluded one.
+	 * For what can only be found out by looking, at the moment it matters,
+	 * such as a path that leads through a symbolic link.
 	 */
-	mayWrite?: (path: string) => Promise<boolean>;
+	maySync?: (path: string) => Promise<boolean>;
 	/**
 	 * Files for which a conflict does not leave a second file next to the
 	 * first, and is not merged: the file is held. This device's version stays
@@ -208,6 +209,7 @@ export class SyncEngine {
 	async revive(deleted: RemoteRecord, path: string, data: Bytes): Promise<string> {
 		const known = this.entries.get(deleted.id);
 		if (known) return known.at ?? known.path;
+		if (!(await this.allowed(path))) throw new Error("its folder is not synced on this device");
 		let target = path;
 		for (let attempt = 1; this.where.has(target) || (await this.fs.stat(target)); attempt++) {
 			target = restoredPath(path, this.now(), attempt);
@@ -251,6 +253,27 @@ export class SyncEngine {
 			forgotten++;
 		}
 		return forgotten;
+	}
+
+	/**
+	 * Looks again at files that were out of reach for a while, without going
+	 * by what was known of them. One that `gone` says is not there is
+	 * forgotten, so that its absence does not count as a deletion: the next
+	 * sync brings it back if the server still has it. Every other one is
+	 * compared by its content at the next sync, whatever its time and size
+	 * say. Not while a sync is running.
+	 */
+	async lookAgain(matches: (path: string) => boolean, gone: (path: string) => Promise<boolean>): Promise<void> {
+		for (const entry of [...this.entries.values()]) {
+			const here = entry.at ?? entry.path;
+			if (!matches(here)) continue;
+			if (await gone(here)) {
+				await this.dropEntry(entry);
+				await this.release(here);
+			} else {
+				await this.setEntry({ ...entry, mtime: -1, size: -1 });
+			}
+		}
 	}
 
 	/**
@@ -333,7 +356,7 @@ export class SyncEngine {
 		let restored = 0;
 		for (const entry of [...this.entries.values()]) {
 			const here = entry.at ?? entry.path;
-			if (this.excluded(here) || !entry.blob || (await this.fs.stat(here))) continue;
+			if (this.excluded(here) || !entry.blob || (await this.fs.stat(here)) || !(await this.allowed(here))) continue;
 			const stat = await this.fs.write(here, await this.fetch(entry), entry.mtime > 0 ? entry.mtime : undefined);
 			await this.setEntry({ ...entry, mtime: stat.mtime, size: stat.size });
 			restored++;
@@ -367,6 +390,11 @@ export class SyncEngine {
 
 	private excluded(path: string): boolean {
 		return this.options.isExcluded?.(path) ?? false;
+	}
+
+	/** Whether the path may be touched, found out by looking right now. */
+	private async allowed(path: string): Promise<boolean> {
+		return (await this.options.maySync?.(path)) ?? true;
 	}
 
 	private now(): number {
@@ -665,23 +693,33 @@ export class SyncEngine {
 
 		if (!entry) {
 			if (record.deleted || this.excluded(meta.path)) return false;
-			if (this.options.mayWrite && !(await this.options.mayWrite(meta.path))) return false;
+			if (!(await this.allowed(meta.path))) return false;
 			if (await this.install(record, meta, scan, report)) report.changed.push(meta.path);
 			return true;
 		}
-		if (this.excluded(entry.at ?? entry.path)) return false;
+		const here = entry.at ?? entry.path;
+		if (this.excluded(here) || !(await this.allowed(here))) return false;
 
 		const status = await this.recheck(entry, scan);
-		const here = entry.at ?? entry.path;
 		const edited = status.kind === "modified" || (status.kind === "moved" && status.modified);
+		const pathChanged = !record.deleted && meta.path !== entry.path;
+		// Moved, on another device, to where this device may not write: to this
+		// device the file is gone, as if it had been deleted there.
+		const out = pathChanged && !(await this.allowed(meta.path));
 
-		if (record.deleted) {
+		if (record.deleted || out) {
 			if (status.kind === "missing") {
 				await this.dropEntry(entry);
 			} else if (!edited) {
 				await this.fs.remove(here);
 				await this.dropEntry(entry);
 				report.changed.push(here);
+				if (out) this.log(`${here} was moved to ${meta.path} on another device, which is not synced here: it is removed from this device`);
+			} else if (out) {
+				// Edited here meanwhile: the edit stays, as a file of its own.
+				await this.dropEntry(entry);
+				scan.untracked.add(here);
+				this.log(`${here} was moved to ${meta.path} on another device, which is not synced here: this device's version stays as a new file`);
 			} else {
 				// Edited here after the version that was deleted elsewhere: the
 				// edit wins. With no tag the file counts as changed and is pushed.
@@ -691,14 +729,13 @@ export class SyncEngine {
 			return true;
 		}
 
-		const pathChanged = meta.path !== entry.path;
 		const contentChanged = record.blob !== entry.blob;
 		let target = meta.path;
 		let dirty = false;
 
 		if (status.kind === "missing") {
 			// Deleted here, changed elsewhere: the change wins and the file comes back.
-			if (this.options.mayWrite && !(await this.options.mayWrite(target))) return false;
+			if (!(await this.allowed(target))) return false;
 			await this.vacate(target, scan);
 			await this.fs.write(target, await this.fetch(record), meta.mtime);
 		} else {
@@ -877,6 +914,9 @@ export class SyncEngine {
 			const status = scan.status.get(entry.id);
 			const here = entry.at ?? entry.path;
 			if (!status || status.kind === "clean" || this.excluded(here)) continue;
+			// Looked at now: a file that is gone, or that differs, may be one whose
+			// folder was swapped for a link since the scan.
+			if (!(await this.allowed(here))) continue;
 			// Held files stay as they are on both sides.
 			if (this.held.has(here)) continue;
 			if (status.kind === "modified" && (await this.options.holdEdit?.(here))) {
@@ -944,6 +984,8 @@ export class SyncEngine {
 	}
 
 	private async prepareWrite(entry: Entry | null, path: string, report: SyncReport): Promise<Prepared | null> {
+		// Asked again for every file: sending many can take long.
+		if (!(await this.allowed(path))) return null;
 		const stat = await this.fs.stat(path);
 		if (!stat) return null;
 		const limit = this.options.maxFileSize?.();

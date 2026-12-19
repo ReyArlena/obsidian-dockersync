@@ -27,8 +27,8 @@ export interface ConfigSource {
 	/** The categories this device syncs. */
 	choice(): ConfigChoice;
 	ownPluginId: string;
-	/** Finds out whether a path on this device is a symbolic link that is not synced. */
-	skipLink(path: string): Promise<boolean>;
+	/** Finds out whether a path on this device is, or lies in, a symbolic link. Those are not synced. */
+	skipLink(path: string, kind: "folder" | "file"): Promise<boolean>;
 	/** Told about every settings file that is written here, by its synced path. */
 	wrote?(path: string, stat: FileStat): void;
 }
@@ -140,12 +140,12 @@ export class ObsidianFs implements VaultFs {
 		const consider = async (local: string): Promise<void> => {
 			const relative = local.slice(dir.length + 1);
 			const category = configCategory(relative, config.ownPluginId);
-			if (category === null || !choice[category] || (await config.skipLink(local))) return;
+			if (category === null || !choice[category] || (await config.skipLink(local, "file"))) return;
 			const stat = await adapter.stat(local);
 			if (stat?.type === "file") found.push({ path: CONFIG_PREFIX + relative, mtime: stat.mtime, size: stat.size });
 		};
 		const walk = async (folder: string, depth: number): Promise<void> => {
-			if (depth > CONFIG_DEPTH || !(await adapter.exists(folder)) || (await config.skipLink(folder))) return;
+			if (depth > CONFIG_DEPTH || !(await adapter.exists(folder)) || (await config.skipLink(folder, "folder"))) return;
 			const listing = await adapter.list(folder);
 			for (const file of listing.files) await consider(file);
 			for (const sub of listing.folders) {

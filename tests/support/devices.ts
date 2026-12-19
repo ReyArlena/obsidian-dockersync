@@ -1,4 +1,5 @@
 import { SyncEngine, SyncOptions, SyncReport } from "../../src/core/engine";
+import { VaultFs } from "../../src/core/types";
 import { VaultKeys } from "../../src/crypto/format";
 import { Clock, MemoryFs, MemoryRemote, MemoryServer, MemoryStore } from "./memory";
 
@@ -7,6 +8,8 @@ const VAULT_KEY = new Uint8Array(32).map((_, i) => i * 3 + 1);
 /** One device of a test: its files, its saved state and its engine. */
 export class Device {
 	readonly fs: MemoryFs;
+	/** The files the engine works with from the next restart on, where those are not the ones in memory. */
+	vault: VaultFs | undefined;
 	readonly store = new MemoryStore();
 	readonly remote: MemoryRemote;
 	readonly log: string[] = [];
@@ -14,7 +17,7 @@ export class Device {
 	isExcluded: ((path: string) => boolean) | undefined;
 	maxFileSize: number | undefined;
 	readonly stashed: Record<string, string> = {};
-	mayWrite: ((path: string) => boolean) | undefined;
+	maySync: ((path: string) => boolean | Promise<boolean>) | undefined;
 	holdEdit: ((path: string) => boolean) | undefined;
 	takeTheirs: ((path: string) => boolean) | undefined;
 	forgetWhenMissing: ((path: string) => boolean) | undefined;
@@ -31,14 +34,14 @@ export class Device {
 	/** Starts the engine from the saved state, as after restarting Obsidian. */
 	async restart(): Promise<void> {
 		this.engine = await SyncEngine.open({
-			fs: this.fs,
+			fs: this.vault ?? this.fs,
 			store: this.store,
 			remote: this.remote,
 			keys: await VaultKeys.from(VAULT_KEY),
 			deviceName: this.name,
 			isExcluded: (path) => this.isExcluded?.(path) ?? false,
 			maxFileSize: () => this.maxFileSize,
-			mayWrite: (path) => Promise.resolve(this.mayWrite?.(path) ?? true),
+			maySync: (path) => Promise.resolve(this.maySync?.(path) ?? true),
 			holdOnConflict: (path) => path.startsWith(".obsidian/"),
 			holdEdit: (path) => Promise.resolve(this.holdEdit?.(path) ?? false),
 			takeTheirs: (path) => this.takeTheirs?.(path) ?? false,

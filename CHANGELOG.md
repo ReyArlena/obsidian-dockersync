@@ -21,8 +21,13 @@ All notable changes to Docker Sync are documented here. The format follows
 - Syncing as you type, with changes from other devices arriving in the open
   note.
 - Settings: pause, live updates, sync interval, largest file, exclude list,
-  symlinked folders and files (off by default), devices with sign out, a new
-  passphrase, and a sync log.
+  devices with sign out, a new passphrase, and a sync log.
+- Symbolic links are never synced. A path is looked at right before anything
+  is sent, written, renamed or removed there, so a folder that is swapped for
+  a link while Obsidian is open is not written through and is not taken for
+  deleted. A notice says when a folder that was synced has become a link, and
+  a link that becomes a folder again is synced again. The settings name the
+  links that were found.
 - A copy of a note is stashed for a week before a merge replaces it.
 - Version history of a file, with what changed since and a way to restore.
 - Deleted files that can be brought back, and a setting for how long the

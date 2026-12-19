@@ -6,8 +6,6 @@ export interface Settings {
 	vaultLabel: string;
 	/** Not synced, one entry per line. */
 	excludes: string;
-	syncSymlinkedFolders: boolean;
-	syncSymlinkedFiles: boolean;
 	/** Keep a connection open so changes from other devices arrive at once. */
 	liveUpdates: boolean;
 	/** Minutes between syncs when nothing asks for one. */
@@ -30,8 +28,6 @@ export const DEFAULT_SETTINGS: Settings = {
 	vaultId: "",
 	vaultLabel: "",
 	excludes: "",
-	syncSymlinkedFolders: false,
-	syncSymlinkedFiles: false,
 	liveUpdates: true,
 	syncInterval: 5,
 	maxFileMb: 200,

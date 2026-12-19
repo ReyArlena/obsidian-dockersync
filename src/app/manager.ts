@@ -46,7 +46,7 @@ export interface ManagerOptions {
 	/** Largest file in bytes that is uploaded, asked before every sync. */
 	maxFileSize?: () => number | undefined;
 	stash?: EngineOptions["stash"];
-	mayWrite?: EngineOptions["mayWrite"];
+	maySync?: EngineOptions["maySync"];
 	holdOnConflict?: EngineOptions["holdOnConflict"];
 	holdEdit?: EngineOptions["holdEdit"];
 	takeTheirs?: EngineOptions["takeTheirs"];
@@ -139,7 +139,7 @@ export class SyncManager {
 			isExcluded: options.isExcluded,
 			maxFileSize: options.maxFileSize,
 			stash: options.stash,
-			mayWrite: options.mayWrite,
+			maySync: options.maySync,
 			holdOnConflict: options.holdOnConflict,
 			holdEdit: options.holdEdit,
 			takeTheirs: options.takeTheirs,

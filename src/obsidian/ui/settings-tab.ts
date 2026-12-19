@@ -1,5 +1,6 @@
 import { App, Notice, PluginSettingTab, Setting, SettingDefinition, SettingDefinitionItem } from "obsidian";
 
+import { linkName } from "../../app/links";
 import { PluginRow, versionsDiffer } from "../../app/plugin-list";
 import type DockerSyncPlugin from "../../main";
 import type { ConfigSetting } from "../../main";
@@ -10,9 +11,11 @@ import { DeletedModal } from "./deleted-modal";
 import { SharesModal } from "./shares-modal";
 import { LogModal } from "./log-modal";
 import { PassphraseModal } from "./passphrase-modal";
-import { ago, bytes, count, summarise } from "./text";
+import { ago, bytes, summarise } from "./text";
 
 const INTERVALS = [1, 2, 5, 10, 15, 30, 60];
+/** How many symbolic links are named in the settings before the rest is only counted. */
+const SHOWN_LINKS = 5;
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -268,41 +271,20 @@ export class DockerSyncSettingTab extends PluginSettingTab {
 		if (!plugin.symlinks.available) return items;
 
 		const about =
-			"Folders that are symbolic links are skipped unless this is on. A linked folder can point at something large outside the vault, and changes from other devices would be written through the link. Other devices receive real copies, not links.";
-		items.push(
-			{
-				name: "Sync symlinked folders",
-				desc: about,
-				aliases: ["symlink", "symbolic link"],
-				render: (setting) => {
-					const found = plugin.symlinks.counts;
-					const here =
-						found.folders + found.files === 0
-							? "This vault has none at the moment."
-							: `This vault has ${count(found.folders, "linked folder", "linked folders")} and ${count(found.files, "linked file", "linked files")}.`;
-					setting.setDesc(`${about} ${here}`);
-					setting.addToggle((toggle) =>
-						toggle.setValue(plugin.settings.syncSymlinkedFolders).onChange(async (value) => {
-							plugin.settings.syncSymlinkedFolders = value;
-							await plugin.excludesChanged();
-						}),
-					);
-				},
+			"Folders and files that are symbolic links are never synced. What a link points at lies outside the vault, so nothing in it is sent, and nothing from your other devices is written into it.";
+		items.push({
+			name: "Symbolic links",
+			desc: about,
+			aliases: ["symlink", "linked folder", "junction"],
+			render: (setting) => {
+				// The settings folder is not counted: what is linked there is not shown as notes.
+				const config = `${this.app.vault.configDir}/`;
+				const links = plugin.symlinks.known.filter((link) => !link.startsWith(config)).map(linkName);
+				const shown = links.slice(0, SHOWN_LINKS).join(", ");
+				const more = links.length > SHOWN_LINKS ? ` and ${links.length - SHOWN_LINKS} more` : "";
+				setting.setDesc(`${about} ${links.length === 0 ? "This vault has none at the moment." : `Not synced on this device: ${shown}${more}.`}`);
 			},
-			{
-				name: "Sync symlinked files",
-				desc: "Single files that are symbolic links are skipped unless this is on.",
-				aliases: ["symlink", "symbolic link"],
-				render: (setting) => {
-					setting.addToggle((toggle) =>
-						toggle.setValue(plugin.settings.syncSymlinkedFiles).onChange(async (value) => {
-							plugin.settings.syncSymlinkedFiles = value;
-							await plugin.excludesChanged();
-						}),
-					);
-				},
-			},
-		);
+		});
 		return items;
 	}
 

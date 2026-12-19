@@ -114,13 +114,33 @@ in the settings. "Show sync history" in a file's menu lists the versions of that
 changed since, and restores one. "Show deleted files" in the command palette brings deleted files back.
 All of it is decrypted on your device.
 
+## Symbolic links
+
+A folder or file in the vault that is a symbolic link is never synced, on any device. What a link
+points at lies outside the vault: it can be large, and changes from your other devices would be
+written into it. The settings name the links that were found. Phones have no links.
+
+- A folder can be swapped for a link, or a link for a folder, at any time, with Obsidian open or
+  closed. The plugin looks at a path, and at every folder above it, right before it sends, writes,
+  renames or removes anything there.
+- A folder that becomes a link stops syncing on this device, and a notice says so. Nothing in it is
+  deleted on the server or on your other devices.
+- A link that becomes a real folder again is synced again, with what changed on either side
+  meanwhile: a note that was changed here and on another device is merged as usual. A note that is
+  missing from the folder is not taken for deleted, it comes back from the server. Removing the
+  link without putting a folder in its place brings the whole folder back the same way.
+- A note that is moved, on another device, into a folder that is a link here is removed from this
+  device, to the trash. If it was edited here meanwhile, it stays as a new note.
+- To move a synced folder out of the vault and link it back, pause syncing first. While the folder
+  is gone and the link is not there yet, its notes look deleted, and that is what would be synced.
+
 ## Where the key is kept
 
 The sign-in of a device and the key of the vault are kept in Obsidian's keychain, not in the plugin's
 settings file. On a system without a secret store, Obsidian keeps its keychain unencrypted and tells
 you so. Your notes are in plain files on the same device either way.
 
-Not synced: community plugins themselves, empty folders, symbolic links unless you switch them on, and
+Not synced: community plugins themselves, empty folders, [symbolic links](#symbolic-links), and
 whatever is on the exclude list of the device. Requires Obsidian 1.13 or later.
 
 ## Development
