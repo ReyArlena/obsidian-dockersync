@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag like 1.2.3 (the version in manifest.json, no "v") builds the
-# plugin and attaches it to a draft release. Publish the draft to release it.
+# plugin and attaches it to a draft release that lists the commits since the
+# release before. Publish the draft to release it.
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
@@ -14,6 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history and tags, so the commits since the previous release can be listed.
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -25,10 +29,27 @@ jobs:
             echo "The tag is $GITHUB_REF_NAME but manifest.json says $version" >&2
             exit 1
           fi
+      - name: Check that the changelog has entries for the version
+        run: |
+          version="$GITHUB_REF_NAME"
+          if ! awk -v heading="## [$version]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            found && /[^[:space:]]/ { entries = 1 }
+            END { exit !entries }
+          ' CHANGELOG.md; then
+            echo "CHANGELOG.md has no entries under [$version]" >&2
+            exit 1
+          fi
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run build
+      - name: Write the release notes
+        env:
+          # For the authors' GitHub logins and GitHub's list of pull requests.
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes main.js manifest.json styles.css
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" main.js manifest.json styles.css

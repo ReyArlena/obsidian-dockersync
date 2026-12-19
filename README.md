@@ -183,7 +183,10 @@ next to this one (`cargo build` in `../obsidian-dockersync-server`), or `DOCKERS
 Set the version in `package.json`, run `bun run version` (it copies the version into `manifest.json` and
 `versions.json`), move the changelog entries under the new version, commit, and push a tag that is the
 bare version number, for example `0.1.0`. The release workflow builds the plugin and attaches `main.js`,
-`manifest.json` and `styles.css` to a draft release. Publishing the draft is the release.
+`manifest.json` and `styles.css` to a draft release that lists the commits since the release before,
+grouped by type. It stops when the tag is not the version in `manifest.json` or the changelog has no
+entries under that version. Publishing the draft is the release. `scripts/release-notes.sh HEAD` prints
+the notes a release of the current commit would get.
 
 ## Credits
 
