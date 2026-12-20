@@ -17,6 +17,49 @@ Your vault is encrypted with a key that is made on your first device. A six-word
 by the plugin, lets your other devices get that key. Keep the passphrase in a password manager: the
 server cannot recover it for you.
 
+## Installing
+
+Docker Sync is not in Obsidian's community plugins yet. Until it is, install it by hand in one of two
+ways. Either way the plugin ends up in a folder named `dockersync` in the vault's plugin folder,
+`<vault>/.obsidian/plugins/`. The `.obsidian` folder is hidden on most systems.
+
+### From a release
+
+1. Download `dockersync.zip` from the
+   [latest release](https://github.com/ReyArlena/obsidian-dockersync/releases/latest).
+2. Unpack it into `<vault>/.obsidian/plugins/`. It holds one folder, `dockersync`.
+3. In Obsidian, open the settings, go to "Community plugins", and enable Docker Sync. Restart Obsidian
+   if it is not listed.
+
+Or in a terminal:
+
+```sh
+cd "/path/to/vault/.obsidian/plugins"
+curl -fsSLO https://github.com/ReyArlena/obsidian-dockersync/releases/latest/download/dockersync.zip
+unzip -o dockersync.zip && rm dockersync.zip
+```
+
+To update, unpack a newer zip over the folder. Do not delete the folder first: the plugin keeps its
+settings in it.
+
+### From source
+
+Needs git, [Bun](https://bun.sh) and Node.js.
+
+```sh
+cd "/path/to/vault/.obsidian/plugins"
+git clone https://github.com/ReyArlena/obsidian-dockersync.git dockersync
+cd dockersync
+bun install
+bun run build
+```
+
+Then enable Docker Sync under "Community plugins" as above. A clone alone is not enough: `main.js`, the
+file Obsidian loads, is not in the repository and is made by the build.
+
+This builds the newest state of the code. For a released version, run `git checkout 0.1.0` (or another
+version) before `bun install`. To update, run `git pull`, `bun install` and `bun run build` again.
+
 ## Setting up a device
 
 1. Create a user on the server: `dockersync user add <name>`. It prints an account key.
@@ -181,8 +224,8 @@ next to this one (`cargo build` in `../obsidian-dockersync-server`), or `DOCKERS
 Set the version in `package.json`, run `bun run version` (it copies the version into `manifest.json` and
 `versions.json`), move the changelog entries under the new version, commit, and push a tag that is the
 bare version number, for example `0.1.0`. The release workflow builds the plugin and attaches `main.js`,
-`manifest.json` and `styles.css` to a draft release that lists the commits since the release before,
-grouped by type. It stops when the tag is not the version in `manifest.json` or the changelog has no
+`manifest.json`, `styles.css` and `dockersync.zip` (a folder with those three files) to a draft release
+that lists the commits since the release before, grouped by type. It stops when the tag is not the version in `manifest.json` or the changelog has no
 entries under that version. Publishing the draft is the release. `scripts/release-notes.sh HEAD` prints
 the notes a release of the current commit would get.
 
