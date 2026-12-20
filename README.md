@@ -90,6 +90,7 @@ server. For each file you choose:
 - **Use this device's**: this device's version goes to the server and to your other devices.
 - **Use the server's**: the server's version replaces this device's.
 - **Merge**: opens the merge tool, described below.
+- **Keep both** (notes only): both files stay in the vault as they are and the conflict is closed.
 
 ### The merge tool
 

@@ -23,6 +23,9 @@ All notable changes to Docker Sync are documented here. The format follows
 - Nothing is taken from the server before you choose. Before, the merge
   started out with the server's lines picked everywhere.
 - Closing the merge tool with changes that were not saved asks first.
+- The conflicts list shows each file's buttons on one line under its text.
+  Keeping both files of a note is a "Keep both" button there, no longer an
+  icon.
 
 ## [0.1.0] - 2026-12-19
 

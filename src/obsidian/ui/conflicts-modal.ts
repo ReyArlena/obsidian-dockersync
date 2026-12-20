@@ -168,13 +168,6 @@ export class ConflictsModal extends Modal {
 			.setName(note.path)
 			.setDesc(`Changed on two devices in the same place. This device's version is kept as ${note.copy}.`);
 		setting.settingEl.addClass("dockersync-conflict");
-		setting.addExtraButton((button) =>
-			button
-				.setIcon("copy")
-				.setTooltip("Keep both files as they are")
-				.setDisabled(this.busy)
-				.onClick(() => void this.act(() => plugin.decideConflict(note, "both"), `Both versions of ${note.path} are kept.`)),
-		);
 		const read = async (path: string): Promise<Uint8Array | null> => ((await plugin.fs.stat(path)) ? plugin.fs.read(path) : null);
 		this.choices(
 			setting,
@@ -192,6 +185,13 @@ export class ConflictsModal extends Modal {
 					() => plugin.decideConflict(note, side),
 					side === "mine" ? `This device's version of ${note.path} was kept.` : `The server's version of ${note.path} was kept.`,
 				),
+		);
+		setting.addButton((button) =>
+			button
+				.setButtonText("Keep both")
+				.setTooltip("Both files stay as they are")
+				.setDisabled(this.busy)
+				.onClick(() => void this.act(() => plugin.decideConflict(note, "both"), `Both versions of ${note.path} are kept.`)),
 		);
 	}
 
