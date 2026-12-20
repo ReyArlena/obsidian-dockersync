@@ -11,6 +11,19 @@ All notable changes to Docker Sync are documented here. The format follows
 - Releases have `dockersync.zip` attached: the plugin folder, ready to unpack
   into a vault. The readme says how to install by hand and from source.
 
+### Changed
+
+- The merge tool shows the two versions next to each other, line by line:
+  the server's on the left, this device's on the right, with the changed
+  words marked and unchanged stretches folded away. Arrows take the server's
+  lines into your version, the right side can be typed in and undone like a
+  note, and it is what gets saved. The separate result box is gone. On a
+  narrow screen the two versions are in one column with "Keep mine" and
+  "Take the server's" on each difference.
+- Nothing is taken from the server before you choose. Before, the merge
+  started out with the server's lines picked everywhere.
+- Closing the merge tool with changes that were not saved asks first.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

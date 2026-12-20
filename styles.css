@@ -296,95 +296,176 @@
 	justify-content: flex-end;
 }
 
-.dockersync-merge {
-	display: flex;
-	flex-direction: column;
-	gap: var(--size-4-2);
-	max-height: 45vh;
-	overflow: auto;
-	user-select: text;
+/* The merge tool: the server's version next to this device's, on CodeMirror's merge view. */
+
+.modal.dockersync-merge-modal {
+	width: min(1280px, 94vw);
+	max-width: none;
 }
 
-.dockersync-merge-block {
-	padding: var(--size-4-2);
-	border: var(--border-width) solid var(--background-modifier-border);
-	border-radius: var(--radius-m);
-}
-
-.dockersync-merge-head {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	justify-content: space-between;
-	gap: var(--size-4-2);
-	margin-bottom: var(--size-4-2);
+.dockersync-merge-intro {
+	margin-top: 0;
 	color: var(--text-muted);
 	font-size: var(--font-ui-small);
 }
 
-.dockersync-merge-choices {
+.dockersync-merge-bar {
 	display: flex;
 	flex-wrap: wrap;
+	align-items: center;
 	gap: var(--size-4-1);
+	margin-bottom: var(--size-4-2);
 }
 
-.dockersync-merge-sides {
+.dockersync-merge-count {
+	margin-right: var(--size-4-2);
+	font-size: var(--font-ui-small);
+}
+
+.dockersync-merge-all {
+	margin-left: auto;
+}
+
+/* Two headings over the two versions, with the column of buttons between them. */
+.dockersync-merge-heads {
 	display: grid;
 	grid-template-columns: 1fr 1fr;
-	gap: var(--size-4-2);
-}
-
-.dockersync-merge-side {
-	min-width: 0;
-	padding: var(--size-4-2);
-	border: var(--border-width) solid transparent;
-	border-radius: var(--radius-s);
+	column-gap: 2.4em;
+	padding: var(--size-2-2) var(--size-4-2);
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-bottom: none;
+	border-radius: var(--radius-m) var(--radius-m) 0 0;
 	background: var(--background-secondary);
-	cursor: var(--cursor);
-	opacity: 0.6;
-}
-
-.dockersync-merge-side.is-chosen {
-	border-color: var(--interactive-accent);
-	opacity: 1;
-}
-
-.dockersync-merge-label {
-	margin-bottom: var(--size-2-2);
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 }
 
-.dockersync-merge-lines {
-	margin: 0;
-	font-family: var(--font-monospace);
-	font-size: var(--font-ui-smaller);
-	white-space: pre-wrap;
-	overflow-wrap: anywhere;
-}
-
-.dockersync-merge + .dockersync-merge-label {
-	margin-top: var(--size-4-3);
-}
-
-.dockersync-merge-result {
-	width: 100%;
+.dockersync-merge-tool {
 	margin-bottom: var(--size-4-2);
-	font-family: var(--font-monospace);
-	font-size: var(--font-ui-smaller);
-	resize: vertical;
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+	user-select: text;
 }
 
-@media (max-width: 600px) {
-	.dockersync-merge-sides {
-		grid-template-columns: 1fr;
-	}
+.dockersync-merge-tool.is-wide {
+	border-radius: 0 0 var(--radius-m) var(--radius-m);
+}
 
-	/* On a phone the whole dialog scrolls, not a list inside it. */
-	.dockersync-merge {
-		max-height: none;
-		overflow: visible;
-	}
+.dockersync-merge-tool .cm-mergeView,
+.dockersync-merge-tool > .cm-editor {
+	height: 60vh;
+}
+
+.dockersync-merge-tool .cm-editor {
+	background: transparent;
+	color: var(--text-normal);
+	font-size: var(--font-ui-smaller);
+}
+
+.dockersync-merge-tool .cm-editor.cm-focused {
+	outline: none;
+}
+
+.dockersync-merge-tool .cm-editor .cm-scroller {
+	font-family: var(--font-monospace);
+	line-height: 1.5;
+}
+
+.dockersync-merge-tool .cm-editor .cm-content {
+	caret-color: var(--text-normal);
+}
+
+.dockersync-merge-tool .cm-editor .cm-gutters {
+	border: none;
+	background: transparent;
+	color: var(--text-faint);
+}
+
+.dockersync-merge-tool .cm-editor .cm-selectionBackground,
+.dockersync-merge-tool .cm-editor .cm-content ::selection {
+	background: var(--text-selection);
+}
+
+/* The server's lines in red, this device's in green. */
+.dockersync-merge-tool .cm-editor.cm-merge-a .cm-changedLine,
+.dockersync-merge-tool .cm-editor .cm-deletedChunk {
+	background-color: rgba(var(--color-red-rgb), 0.12);
+}
+
+.dockersync-merge-tool .cm-editor.cm-merge-b .cm-changedLine,
+.dockersync-merge-tool .cm-editor .cm-inlineChangedLine {
+	background-color: rgba(var(--color-green-rgb), 0.12);
+}
+
+.dockersync-merge-tool .cm-editor.cm-merge-a .cm-changedText,
+.dockersync-merge-tool .cm-editor .cm-deletedChunk .cm-deletedText {
+	background: rgba(var(--color-red-rgb), 0.3);
+}
+
+.dockersync-merge-tool .cm-editor.cm-merge-b .cm-changedText {
+	background: rgba(var(--color-green-rgb), 0.3);
+}
+
+.dockersync-merge-tool .cm-editor.cm-merge-a .cm-changedLineGutter,
+.dockersync-merge-tool .cm-editor .cm-deletedLineGutter {
+	background: var(--color-red);
+}
+
+.dockersync-merge-tool .cm-editor.cm-merge-b .cm-changedLineGutter {
+	background: var(--color-green);
+}
+
+.dockersync-merge-tool .cm-editor .cm-collapsedLines {
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-family: var(--font-interface);
+}
+
+/* The two versions fill the box even when the text is short. */
+.dockersync-merge-tool .cm-mergeViewEditors {
+	min-height: 100%;
+}
+
+/* The column between the two versions, with the button of each difference. */
+.dockersync-merge-tool .cm-merge-revert {
+	width: 2.4em;
+	border-inline: var(--border-width) solid var(--background-modifier-border);
+	background: var(--background-secondary);
+}
+
+.dockersync-merge-tool .cm-merge-revert button.dockersync-merge-take {
+	height: auto;
+	padding: var(--size-2-1) 0;
+	color: var(--text-accent);
+	box-shadow: none;
+}
+
+.dockersync-merge-tool .cm-merge-revert button.dockersync-merge-take:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-accent-hover);
+}
+
+/* One column: the two buttons of a difference sit on the server's lines. */
+.dockersync-merge-tool .cm-editor .cm-deletedChunk .cm-chunkButtons {
+	display: flex;
+	gap: var(--size-2-2);
+}
+
+.dockersync-merge-tool .cm-editor .cm-deletedChunk button {
+	height: auto;
+	margin: 0;
+	padding: var(--size-2-1) var(--size-4-2);
+	border-radius: var(--radius-s);
+	background: var(--interactive-normal);
+	color: var(--text-normal);
+	font-family: var(--font-interface);
+	font-size: var(--font-ui-smaller);
+}
+
+.dockersync-merge-tool .cm-editor .cm-deletedChunk button.dockersync-merge-take {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
 }
 
 .dockersync-developer > .setting-item-heading {

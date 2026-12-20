@@ -1,7 +1,9 @@
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice, Platform, Setting, setIcon, setTooltip } from "obsidian";
 
-import { assemble, MergeBlock, mergeBlocks, MergeChoice } from "../../core/diff";
+import { forEditing, forSaving, usesCrlf } from "../../app/merge-text";
+import { confirm } from "./confirm";
 import { asText } from "./diff-view";
+import { MergeEditor, mergeEditor } from "./merge-editor";
 import { count } from "./text";
 
 /** Two versions of a file to put one from, and what is done with the result. */
@@ -15,30 +17,29 @@ export interface MergeSource {
 	save(text: string): Promise<void>;
 }
 
-const CHOICES: [MergeChoice, string][] = [
-	["mine", "This device's"],
-	["theirs", "The server's"],
-	["both", "Both"],
-];
-/** How many unchanged lines are shown around a difference. */
-const CONTEXT = 3;
+/** The narrowest dialog that shows the two versions next to each other, in pixels. */
+const WIDE = 720;
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * Puts one version together from two: for each place where they differ,
- * this device's lines, the server's or both. The result can be edited by
- * hand before it is saved.
+ * Puts one version together from two. The server's version is on the left and
+ * cannot be changed. This device's is on the right: lines of the server's can
+ * be taken into it, it can be typed in, and it is what gets saved.
  */
 export class MergeModal extends Modal {
-	private blocks: MergeBlock[] = [];
-	private choices: MergeChoice[] = [];
-	private ending = false;
-	private result: HTMLTextAreaElement | null = null;
+	private editor: MergeEditor | null = null;
+	/** This device's text as the editor got it. */
+	private before = "";
+	private crlf = false;
+	private counter: HTMLElement | null = null;
 	private problem: HTMLElement | null = null;
+	private wide = true;
 	private saving = false;
+	/** The result is saved, or the person said that it may be lost. */
+	private settled = false;
 
 	constructor(
 		app: App,
@@ -49,12 +50,32 @@ export class MergeModal extends Modal {
 
 	onOpen(): void {
 		this.setTitle(this.source.title);
-		this.modalEl.addClass("dockersync-history-modal");
+		this.modalEl.addClass("dockersync-merge-modal");
 		void this.load();
 	}
 
 	onClose(): void {
+		this.editor?.destroy();
+		this.editor = null;
 		this.contentEl.empty();
+	}
+
+	/** Closing with choices or typing that were not saved asks first. */
+	close(): void {
+		if (this.settled || !this.editor || this.editor.text() === this.before) {
+			super.close();
+			return;
+		}
+		void confirm(this.app, {
+			title: "Leave without saving?",
+			text: "What you took from the server and typed here is lost. The two versions stay as they are.",
+			yes: "Leave",
+			warning: true,
+		}).then((leave) => {
+			if (!leave) return;
+			this.settled = true;
+			super.close();
+		});
 	}
 
 	private async load(): Promise<void> {
@@ -82,39 +103,52 @@ export class MergeModal extends Modal {
 			stop("These files are not text, so they cannot be merged here. Choose one of them instead.");
 			return;
 		}
-		this.blocks = mergeBlocks(mine, theirs);
-		this.choices = this.blocks.filter((block) => block.kind === "differs").map(() => "theirs");
-		this.ending = mine.endsWith("\n") || theirs.endsWith("\n");
-		if (this.choices.length === 0) {
+		this.crlf = usesCrlf(mine);
+		this.before = forEditing(mine);
+		const server = forEditing(theirs);
+		if (this.before === server) {
 			stop("The two versions are the same.");
 			return;
 		}
-		this.draw();
+		this.draw(server, this.before);
 	}
 
-	private draw(): void {
+	private draw(server: string, mine: string): void {
 		const { contentEl } = this;
 		contentEl.empty();
+		this.wide = !Platform.isPhone && contentEl.clientWidth >= WIDE;
 		contentEl.createEl("p", {
-			text: `The two versions differ in ${count(this.choices.length, "place", "places")}. Choose for each whose lines are kept. The result below can be edited before it is saved.`,
+			cls: "dockersync-merge-intro",
+			text: this.wide
+				? "The server's version is on the left. Yours is on the right and is what gets saved. The arrows on a difference take the server's lines, and you can type on the right."
+				: "Lines in red are the server's, lines in green are yours. Choose on each difference, or type. What is not red gets saved.",
 		});
 
-		const list = contentEl.createDiv({ cls: "dockersync-merge" });
-		let index = 0;
-		this.blocks.forEach((block, position) => {
-			if (block.kind === "same") this.drawSame(list, block.lines, position === 0, position === this.blocks.length - 1);
-			else this.drawDifference(list, block, index++);
-		});
+		const bar = contentEl.createDiv({ cls: "dockersync-merge-bar" });
+		this.counter = bar.createSpan({ cls: "dockersync-merge-count" });
+		const step = (icon: string, text: string, to: "next" | "previous"): void => {
+			const button = bar.createEl("button", { cls: "clickable-icon" });
+			setIcon(button, icon);
+			setTooltip(button, text);
+			button.setAttribute("aria-label", text);
+			button.addEventListener("click", () => this.editor?.go(to));
+		};
+		step("arrow-up", "Previous difference", "previous");
+		step("arrow-down", "Next difference", "next");
+		const all = bar.createEl("button", { cls: "dockersync-merge-all", text: "Take everything from the server" });
+		all.addEventListener("click", () => this.editor?.takeAll());
 
-		contentEl.createDiv({ cls: "dockersync-merge-label", text: "Result" });
-		const result = contentEl.createEl("textarea", { cls: "dockersync-merge-result" });
-		result.rows = 10;
-		result.spellcheck = false;
-		result.value = assemble(this.blocks, this.choices, this.ending);
-		this.result = result;
-		contentEl.createDiv({ cls: "dockersync-diff-note", text: "Choosing again above replaces what was typed here." });
+		if (this.wide) {
+			const heads = contentEl.createDiv({ cls: "dockersync-merge-heads" });
+			heads.createDiv({ text: "Server" });
+			heads.createDiv({ text: "This device: what gets saved" });
+		}
+		const host = contentEl.createDiv({ cls: "dockersync-merge-tool" });
+		host.toggleClass("is-wide", this.wide);
+		this.editor = mergeEditor({ parent: host, server, mine, wide: this.wide, changed: () => this.changed() });
 		this.problem = contentEl.createDiv({ cls: "dockersync-error" });
 		this.problem.hide();
+		this.changed();
 
 		new Setting(contentEl)
 			.addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()))
@@ -126,60 +160,13 @@ export class MergeModal extends Modal {
 			);
 	}
 
-	/** Lines both versions have: a few next to each difference, the rest counted. */
-	private drawSame(list: HTMLElement, lines: string[], first: boolean, last: boolean): void {
-		const box = list.createDiv({ cls: "dockersync-diff" });
-		const line = (text: string): void => {
-			box.createDiv({ cls: "dockersync-diff-line" }).createSpan({ cls: "dockersync-diff-text", text: text === "" ? " " : text });
-		};
-		const head = first ? 0 : CONTEXT;
-		const tail = last ? 0 : CONTEXT;
-		if (lines.length <= head + tail + 1) {
-			lines.forEach(line);
-			return;
-		}
-		lines.slice(0, head).forEach(line);
-		const skipped = lines.length - head - tail;
-		box.createDiv({ cls: "dockersync-diff-skip", text: count(skipped, "unchanged line", "unchanged lines") });
-		lines.slice(lines.length - tail).forEach(line);
-	}
-
-	private drawDifference(list: HTMLElement, block: Extract<MergeBlock, { kind: "differs" }>, index: number): void {
-		const el = list.createDiv({ cls: "dockersync-merge-block" });
-		const head = el.createDiv({ cls: "dockersync-merge-head" });
-		head.createSpan({ text: `Difference ${index + 1} of ${this.choices.length}` });
-		const buttons = new Map<MergeChoice, HTMLElement>();
-		const group = head.createDiv({ cls: "dockersync-merge-choices" });
-		const sides = el.createDiv({ cls: "dockersync-merge-sides" });
-		const panes = new Map<Exclude<MergeChoice, "both">, HTMLElement>();
-
-		const show = (): void => {
-			const choice = this.choices[index];
-			for (const [key, button] of buttons) button.toggleClass("mod-cta", key === choice);
-			for (const [key, pane] of panes) pane.toggleClass("is-chosen", choice === key || choice === "both");
-		};
-		const choose = (choice: MergeChoice): void => {
-			this.choices[index] = choice;
-			show();
-			if (this.result) this.result.value = assemble(this.blocks, this.choices, this.ending);
-			this.problem?.hide();
-		};
-		for (const [choice, label] of CHOICES) {
-			const button = group.createEl("button", { text: label });
-			button.addEventListener("click", () => choose(choice));
-			buttons.set(choice, button);
-		}
-		const pane = (side: "mine" | "theirs", label: string, lines: string[]): void => {
-			const box = sides.createDiv({ cls: "dockersync-merge-side" });
-			box.createDiv({ cls: "dockersync-merge-label", text: label });
-			if (lines.length === 0) box.createDiv({ cls: "dockersync-diff-skip", text: "No lines here" });
-			else box.createEl("pre", { cls: "dockersync-merge-lines", text: lines.join("\n") });
-			box.addEventListener("click", () => choose(side));
-			panes.set(side, box);
-		};
-		pane("mine", "This device", block.mine);
-		pane("theirs", "Server", block.theirs);
-		show();
+	private changed(): void {
+		this.problem?.hide();
+		if (!this.editor || !this.counter) return;
+		const left = this.editor.differences();
+		if (left === 0) this.counter.setText(this.wide ? "Your version is the same as the server's now." : "No differences left.");
+		else if (this.wide) this.counter.setText(`${count(left, "difference", "differences")} from the server's version`);
+		else this.counter.setText(`${count(left, "difference", "differences")} left`);
 	}
 
 	private fail(text: string): void {
@@ -188,8 +175,8 @@ export class MergeModal extends Modal {
 	}
 
 	private async save(): Promise<void> {
-		if (this.saving || !this.result) return;
-		const text = this.result.value;
+		if (this.saving || !this.editor) return;
+		const text = forSaving(this.editor.text(), this.crlf);
 		if (this.source.json) {
 			try {
 				JSON.parse(text);
@@ -201,6 +188,7 @@ export class MergeModal extends Modal {
 		this.saving = true;
 		try {
 			await this.source.save(text);
+			this.settled = true;
 			new Notice("The merged version is saved and sent to the server.");
 			this.close();
 		} catch (error) {

@@ -89,8 +89,24 @@ server. For each file you choose:
 
 - **Use this device's**: this device's version goes to the server and to your other devices.
 - **Use the server's**: the server's version replaces this device's.
-- **Merge**: both versions are shown next to each other. For each difference you pick this device's
-  lines, the server's or both, edit the result if you want, and save it. It is sent to the server.
+- **Merge**: opens the merge tool, described below.
+
+### The merge tool
+
+The two versions are shown next to each other, line by line: the server's on the left in red, this
+device's on the right in green. Lines that are the same in both are folded away.
+
+- The left side cannot be changed. The right side is what gets saved.
+- The arrows between the two sides take the server's lines for that difference into your version.
+- You can type on the right like in any note, and undo with the usual keys. To keep both, copy from
+  the left and paste on the right.
+- The arrows at the top step through the differences, and "Take everything from the server" makes
+  your version the server's.
+- "Save and send to the server" keeps the right side as the file and sends it to your other devices.
+  Closing with changes that were not saved asks first.
+
+On a narrow screen, such as a phone, there is one column instead: the server's lines in red above
+yours in green, with "Keep mine" and "Take the server's" on each difference.
 
 A version that is replaced on this device is kept for a week in the `stash` folder inside the plugin's
 folder. The second file of a note goes to the trash once you have chosen.
