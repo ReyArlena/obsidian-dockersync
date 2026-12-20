@@ -6,6 +6,11 @@ All notable changes to Docker Sync are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Releases have `dockersync.zip` attached: the plugin folder, ready to unpack
+  into a vault. The readme says how to install by hand and from source.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
